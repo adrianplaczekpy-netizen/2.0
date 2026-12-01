@@ -8,6 +8,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db } from './database';
+import {
+  obtenerMesSiguienteYYYYMM,
+  calcularPlanCuotaConexion,
+  extraerAnticipoDePlan,
+} from './facturacionHelpers';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -23,6 +28,9 @@ const COLUMNAS_MEDIDORES = new Set([
   'estado',
   'fecha_corte',
   'mora_congelada',
+  'lote',
+  'manzana',
+  'cedula_catastral',
   'created_at',
 ]);
 
@@ -547,4 +555,501 @@ test('8. Crear medidor desde Mapa con fallo de red NO agrega pin al mapa y manti
   assert.match(medidoresSrc, /await db\.actualizarMedidorAsync\(/);
   assert.match(medidoresSrc, /await db\.eliminarMedidorAsync\(/);
   assert.equal(/\balert\(/.test(clientesSrc), false);
+});
+
+test('9. Helpers puros: obtenerMesSiguienteYYYYMM y calcularPlanCuotaConexion calculan y validan cuotas', () => {
+  assert.equal(obtenerMesSiguienteYYYYMM(new Date(2026, 10, 30)), '2026-12');
+  assert.equal(obtenerMesSiguienteYYYYMM(new Date(2026, 11, 15)), '2027-01');
+
+  const conAnticipo = calcularPlanCuotaConexion({
+    montoTotal: '200000',
+    anticipo: '50000',
+    cantidadCuotas: '6',
+    periodoInicio: '2026-12',
+  });
+  assert.equal(conAnticipo.valido, true);
+  assert.equal(conAnticipo.montoTotal, 200000);
+  assert.equal(conAnticipo.anticipo, 50000);
+  assert.equal(conAnticipo.saldoFinanciado, 150000);
+  assert.equal(conAnticipo.cantidadCuotas, 6);
+  assert.equal(conAnticipo.montoCuota, 25000);
+  assert.match(conAnticipo.descripcion, /Anticipo: 50\.000 Gs\./);
+
+  const sinAnticipo = calcularPlanCuotaConexion({
+    montoTotal: 180000,
+    anticipo: '',
+    cantidadCuotas: 3,
+    periodoInicio: '2027-01',
+  });
+  assert.equal(sinAnticipo.valido, true);
+  assert.equal(sinAnticipo.montoCuota, 60000);
+
+  const anticipoMayorIgual = calcularPlanCuotaConexion({
+    montoTotal: 200000,
+    anticipo: 200000,
+    cantidadCuotas: 6,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(anticipoMayorIgual.valido, false);
+  assert.match(anticipoMayorIgual.error || '', /menor al monto total/i);
+
+  const cuotasInvalidas = calcularPlanCuotaConexion({
+    montoTotal: 200000,
+    anticipo: 0,
+    cantidadCuotas: 0,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(cuotasInvalidas.valido, false);
+});
+
+test('10. agregarMedidorAsync con planCuotaConexion persiste plan, expone en getMedidorDetalle y revierte si falla plan', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  const ADMIN_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  mock.client.auth.getSession = async () => ({
+    data: { session: { user: { id: ADMIN_UUID, email: 'admin@example.com' } } },
+    error: null,
+  });
+
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const nuevo = await db.agregarMedidorAsync(
+    {
+      cliente_id: CLIENTE_ID,
+      numero_medidor: 50,
+      fecha_instalacion: '2026-11-30',
+      direccion: 'Lote 50 - Fracción San Gabriel',
+      zona: 'San Gabriel',
+      latitud: -25.35,
+      longitud: -57.39,
+      estado: 'activo',
+    },
+    {
+      clientOverride: mock.client,
+      planCuotaConexion: {
+        montoTotal: 200000,
+        anticipo: 50000,
+        cantidadCuotas: 6,
+        periodoInicio: '2026-12',
+      },
+    }
+  );
+
+  assert.equal(nuevo.numero_medidor, 50);
+  assert.equal(mock.tables.planes_financiamiento.length, 1);
+  const planDb = mock.tables.planes_financiamiento[0];
+  assert.equal(planDb.medidor_id, nuevo.id);
+  assert.equal(planDb.tipo, 'cuota_conexion');
+  assert.equal(planDb.estado, 'activo');
+  assert.equal(planDb.monto_total, 200000);
+  assert.equal(planDb.cantidad_cuotas, 6);
+  assert.equal(planDb.monto_cuota, 25000);
+  assert.equal(planDb.cuotas_pagadas, 0);
+  assert.equal(planDb.periodo_inicio, '2026-12');
+  assert.equal(planDb.registrado_por, ADMIN_UUID);
+
+  const detalle = db.getMedidorDetalle(nuevo.id);
+  assert.equal(detalle?.planesFinanciamiento.length, 1);
+  assert.equal(detalle?.planesFinanciamiento[0].monto_cuota, 25000);
+
+  // Recarga desde Supabase conserva el plan
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  const detalleRecargado = db.getMedidorDetalle(nuevo.id);
+  assert.equal(detalleRecargado?.planesFinanciamiento.length, 1);
+  assert.equal(detalleRecargado?.planesFinanciamiento[0].estado, 'activo');
+
+  // Si falla el insert del plan en Supabase, limpia el medidor insertado y no muta memoria local
+  const origFrom = mock.client.from;
+  mock.client.from = (tableName: string) => {
+    const builder = origFrom(tableName);
+    if (tableName === 'planes_financiamiento') {
+      const origInsert = builder.insert.bind(builder);
+      builder.insert = (data: any) => {
+        origInsert(data);
+        builder.then = (resolve: any) =>
+          Promise.resolve({ data: null, error: { message: 'RLS plan denied' } }).then(resolve);
+        return builder;
+      };
+    }
+    return builder;
+  };
+
+  const countBefore = db.getMedidoresParaMapa().length;
+  await assert.rejects(
+    () =>
+      db.agregarMedidorAsync(
+        {
+          cliente_id: CLIENTE_ID,
+          numero_medidor: 51,
+          fecha_instalacion: '2026-11-30',
+          direccion: 'Lote 51',
+          zona: 'San Gabriel',
+          latitud: -25.35,
+          longitud: -57.39,
+          estado: 'activo',
+        },
+        {
+          clientOverride: mock.client,
+          planCuotaConexion: {
+            montoTotal: 150000,
+            anticipo: 0,
+            cantidadCuotas: 3,
+            periodoInicio: '2026-12',
+          },
+        }
+      ),
+    /No se pudo registrar el plan de cuota de conexión: RLS plan denied/
+  );
+  assert.equal(db.getMedidoresParaMapa().length, countBefore);
+  assert.equal(mock.tables.medidores.some((m) => m.numero_medidor === 51), false);
+});
+
+test('11. Facturación mensual incluye cuota_conexion del plan y pagar cuotas incrementa hasta completado', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const medidor = await db.agregarMedidorAsync({
+    cliente_id: CLIENTE_ID,
+    numero_medidor: 77,
+    fecha_instalacion: '2026-11-01',
+    direccion: 'Lote 77',
+    zona: 'San Gabriel',
+    latitud: -25.34,
+    longitud: -57.51,
+    estado: 'activo',
+  }, {
+    planCuotaConexion: {
+      montoTotal: 200000,
+      anticipo: 50000,
+      cantidadCuotas: 2,
+      periodoInicio: '2026-12',
+      registradoPor: 'admin',
+    },
+  });
+
+  // Mes 1 (2026-12): Lectura confirmada -> factura incluye cuota 1 de 2 (75.000)
+  db.registrarLectura({
+    numeroMedidor: medidor.numero_medidor,
+    lecturaActual: 5,
+    fechaLectura: '2026-12-01',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+    registradoPor: 'lector-1',
+  });
+
+  const res1 = db.ejecutarFacturacionMensual('2026-12', '2026-12-01');
+  const fac1 = res1.facturasGeneradas.find((f) => f.medidor_id === medidor.id);
+  assert.ok(fac1);
+  const detCuota1 = (fac1.detalles || []).find((d) => d.concepto === 'cuota_conexion');
+  assert.ok(detCuota1);
+  assert.equal(detCuota1.monto, 75000);
+  assert.match(detCuota1.descripcion, /Cuota de conexión \(1 de 2\)/i);
+
+  // Pagar factura 1 -> cuotas_pagadas = 1, estado = 'activo'
+  db.registrarCobro({
+    facturaId: fac1.id,
+    monto: fac1.total,
+    metodoPago: 'efectivo',
+    cobradorId: 'admin',
+  });
+
+  let detalle = db.getMedidorDetalle(medidor.id);
+  assert.equal(detalle?.planesFinanciamiento[0].cuotas_pagadas, 1);
+  assert.equal(detalle?.planesFinanciamiento[0].estado, 'activo');
+
+  // Mes 2 (2027-01): Lectura confirmada -> factura incluye cuota 2 de 2 (75.000)
+  db.registrarLectura({
+    numeroMedidor: medidor.numero_medidor,
+    lecturaActual: 12,
+    fechaLectura: '2027-01-01',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+    registradoPor: 'lector-1',
+  });
+
+  const res2 = db.ejecutarFacturacionMensual('2027-01', '2027-01-01');
+  const fac2 = res2.facturasGeneradas.find((f) => f.medidor_id === medidor.id);
+  assert.ok(fac2);
+  const detCuota2 = (fac2.detalles || []).find((d) => d.concepto === 'cuota_conexion');
+  assert.ok(detCuota2);
+  assert.equal(detCuota2.monto, 75000);
+  assert.match(detCuota2.descripcion, /Cuota de conexión \(2 de 2\)/i);
+
+  // Pagar factura 2 -> cuotas_pagadas = 2, estado = 'completado'
+  db.registrarCobro({
+    facturaId: fac2.id,
+    monto: fac2.total,
+    metodoPago: 'efectivo',
+    cobradorId: 'admin',
+  });
+
+  detalle = db.getMedidorDetalle(medidor.id);
+  assert.equal(detalle?.planesFinanciamiento[0].cuotas_pagadas, 2);
+  assert.equal(detalle?.planesFinanciamiento[0].estado, 'completado');
+
+  // Mes 3 (2027-02): Plan ya completado -> NO vuelve a cobrar cuota_conexion
+  db.registrarLectura({
+    numeroMedidor: medidor.numero_medidor,
+    lecturaActual: 20,
+    fechaLectura: '2027-02-01',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+    registradoPor: 'lector-1',
+  });
+
+  const res3 = db.ejecutarFacturacionMensual('2027-02', '2027-02-01');
+  const fac3 = res3.facturasGeneradas.find((f) => f.medidor_id === medidor.id);
+  assert.ok(fac3);
+  assert.equal((fac3.detalles || []).some((d) => d.concepto === 'cuota_conexion'), false);
+});
+
+test('12. MedidoresView contiene el formulario y tarjeta de Cuota de Conexión', () => {
+  const medidoresSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MedidoresView.tsx'), 'utf8');
+  assert.match(medidoresSrc, /Generar plan de cuota de conexión/);
+  assert.match(medidoresSrc, /Monto Total de Conexión/);
+  assert.match(medidoresSrc, /Pago Inicial \/ Anticipo/);
+  assert.match(medidoresSrc, /Cantidad de Cuotas Restantes/);
+  assert.match(medidoresSrc, /Valor de cada cuota:/);
+  assert.match(medidoresSrc, /Cuota de Conexión:/);
+  assert.match(medidoresSrc, /Cuotas pagadas:/);
+});
+
+test('13. actualizarPlanFinanciamientoAsync edita cuando cuotas_pagadas === 0 y bloquea si ya tiene pagos o falla RLS', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  const ADMIN_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  mock.client.auth.getSession = async () => ({
+    data: { session: { user: { id: ADMIN_UUID, email: 'admin@example.com' } } },
+    error: null,
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const medidor = await db.agregarMedidorAsync(
+    {
+      cliente_id: CLIENTE_ID,
+      numero_medidor: 88,
+      fecha_instalacion: '2026-11-30',
+      direccion: 'Lote 88',
+      zona: 'San Gabriel',
+      latitud: -25.35,
+      longitud: -57.39,
+      estado: 'activo',
+    },
+    {
+      clientOverride: mock.client,
+      planCuotaConexion: {
+        montoTotal: 200000,
+        anticipo: 50000,
+        cantidadCuotas: 6,
+        periodoInicio: '2026-12',
+      },
+    }
+  );
+
+  const planInicial = db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0];
+  assert.equal(extraerAnticipoDePlan(planInicial), 50000);
+
+  // Editar plan con cuotas_pagadas === 0 -> recalcula monto_cuota y persiste en Supabase
+  const actualizado = await db.actualizarPlanFinanciamientoAsync(
+    planInicial.id,
+    {
+      montoTotal: 300000,
+      anticipo: 60000,
+      cantidadCuotas: 4,
+      periodoInicio: '2027-01',
+    },
+    { clientOverride: mock.client }
+  );
+
+  assert.equal(actualizado.monto_total, 300000);
+  assert.equal(actualizado.cantidad_cuotas, 4);
+  assert.equal(actualizado.monto_cuota, 60000);
+  assert.equal(actualizado.periodo_inicio, '2027-01');
+  assert.equal(mock.tables.planes_financiamiento[0].monto_cuota, 60000);
+  assert.equal(extraerAnticipoDePlan(actualizado), 60000);
+
+  // Recargar desde Supabase conserva la edición
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  const recargado = db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0];
+  assert.equal(recargado.monto_total, 300000);
+  assert.equal(recargado.monto_cuota, 60000);
+
+  // Si falla RLS (0 filas actualizadas) rechaza sin mutar memoria
+  mock.setRlsZeroRowsOnUpdate(true);
+  await assert.rejects(
+    () =>
+      db.actualizarPlanFinanciamientoAsync(
+        recargado.id,
+        { montoTotal: 100000, anticipo: 0, cantidadCuotas: 2, periodoInicio: '2027-02' },
+        { clientOverride: mock.client }
+      ),
+    /No se pudo actualizar el plan en Supabase/
+  );
+  mock.setRlsZeroRowsOnUpdate(false);
+  assert.equal(db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0].monto_total, 300000);
+
+  // Si ya tiene cuotas pagadas -> bloquea edición
+  db.getPlanesFinanciamiento()[0].cuotas_pagadas = 1;
+  await assert.rejects(
+    () =>
+      db.actualizarPlanFinanciamientoAsync(
+        recargado.id,
+        { montoTotal: 100000, anticipo: 0, cantidadCuotas: 2, periodoInicio: '2027-02' },
+        { clientOverride: mock.client }
+      ),
+    /No se puede editar un plan que ya tiene cuotas pagadas/
+  );
+});
+
+test('14. anularPlanFinanciamientoAsync cambia estado a anulado en Supabase y excluye el plan de futuras boletas', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  const ADMIN_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  mock.client.auth.getSession = async () => ({
+    data: { session: { user: { id: ADMIN_UUID, email: 'admin@example.com' } } },
+    error: null,
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const medidor = await db.agregarMedidorAsync(
+    {
+      cliente_id: CLIENTE_ID,
+      numero_medidor: 89,
+      fecha_instalacion: '2026-11-30',
+      direccion: 'Lote 89',
+      zona: 'San Gabriel',
+      latitud: -25.35,
+      longitud: -57.39,
+      estado: 'activo',
+    },
+    {
+      clientOverride: mock.client,
+      planCuotaConexion: {
+        montoTotal: 200000,
+        anticipo: 0,
+        cantidadCuotas: 4,
+        periodoInicio: '2026-12',
+      },
+    }
+  );
+
+  const plan = db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0];
+
+  // Si Supabase falla al anular, NO muta memoria local
+  mock.setFailUpdate({ message: 'Update failed' });
+  await assert.rejects(
+    () =>
+      db.anularPlanFinanciamientoAsync(plan.id, 'Carga errónea', {
+        clientOverride: mock.client,
+      }),
+    /No se pudo anular el plan: Update failed/
+  );
+  mock.setFailUpdate(null);
+  assert.equal(db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0].estado, 'activo');
+
+  // Anular exitosamente
+  const anulado = await db.anularPlanFinanciamientoAsync(plan.id, 'Carga errónea', {
+    clientOverride: mock.client,
+  });
+  assert.equal(anulado.estado, 'anulado');
+  assert.equal(anulado.motivo_anulacion, 'Carga errónea');
+  assert.equal(mock.tables.planes_financiamiento[0].estado, 'anulado');
+
+  // Recargar desde Supabase conserva estado 'anulado'
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  const recargado = db.getMedidorDetalle(medidor.id)!.planesFinanciamiento[0];
+  assert.equal(recargado.estado, 'anulado');
+
+  // Facturar 2026-12 NO debe incluir cuota_conexion del plan anulado
+  db.registrarLectura({
+    numeroMedidor: medidor.numero_medidor,
+    lecturaActual: 5,
+    fechaLectura: '2026-12-01',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+    registradoPor: 'lector-1',
+  });
+  const res = db.ejecutarFacturacionMensual('2026-12', '2026-12-01');
+  const fac = res.facturasGeneradas.find((f) => f.medidor_id === medidor.id);
+  assert.ok(fac);
+  assert.equal((fac.detalles || []).some((d) => d.concepto === 'cuota_conexion'), false);
+});
+
+test('15. MedidoresView expone botones y modales de Editar Plan y Anular Plan', () => {
+  const medidoresSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MedidoresView.tsx'), 'utf8');
+  assert.match(medidoresSrc, /Editar Plan/);
+  assert.match(medidoresSrc, /Anular Plan/);
+  assert.match(medidoresSrc, /plan\.cuotas_pagadas > 0/);
+  assert.match(medidoresSrc, /Editar Plan de Cuota de Conexión/);
+  assert.match(medidoresSrc, /Anular Plan de Financiamiento/);
+  assert.match(medidoresSrc, /actualizarPlanFinanciamientoAsync/);
+  assert.match(medidoresSrc, /anularPlanFinanciamientoAsync/);
+});
+
+test('16. Campos catastrales (lote, manzana, cedula_catastral) persisten en Supabase y se muestran en MedidoresView + contrato PDF', async () => {
+  const mock = createStatefulSupabaseMock();
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const creado = await db.agregarMedidorAsync(
+    {
+      cliente_id: CLIENTE_ID,
+      numero_medidor: 410,
+      fecha_instalacion: '2026-11-30',
+      direccion: 'Fracción San Gabriel, Calle 4',
+      zona: 'Norte',
+      latitud: -25.34,
+      longitud: -57.51,
+      estado: 'activo',
+      lote: '14',
+      manzana: '3',
+      cedula_catastral: '27-0155-04',
+    },
+    { clientOverride: mock.client }
+  );
+
+  assert.equal(creado.lote, '14');
+  assert.equal(creado.manzana, '3');
+  assert.equal(creado.cedula_catastral, '27-0155-04');
+  assert.equal(mock.tables.medidores.find((m: any) => m.id === creado.id)?.lote, '14');
+  assert.equal(mock.tables.medidores.find((m: any) => m.id === creado.id)?.manzana, '3');
+  assert.equal(mock.tables.medidores.find((m: any) => m.id === creado.id)?.cedula_catastral, '27-0155-04');
+
+  const actualizado = await db.actualizarMedidorAsync(
+    creado.id,
+    {
+      lote: '15',
+      manzana: '4B',
+      cedula_catastral: '27-0155-09',
+    },
+    { clientOverride: mock.client }
+  );
+  assert.equal(actualizado.lote, '15');
+  assert.equal(actualizado.manzana, '4B');
+  assert.equal(actualizado.cedula_catastral, '27-0155-09');
+
+  // Recarga desde Supabase conserva los 3 campos
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  const recargado = db.getMedidorDetalle(creado.id)?.medidor;
+  assert.equal(recargado?.lote, '15');
+  assert.equal(recargado?.manzana, '4B');
+  assert.equal(recargado?.cedula_catastral, '27-0155-09');
+
+  const paraContrato = db.getClienteContratoParaPdf(CLIENTE_ID, creado.id);
+  assert.equal(paraContrato?.medidor?.id, creado.id);
+  assert.equal(paraContrato?.tarifas.precio_m3, db.getTarifasVigentes().precio_m3);
+
+  const medidoresSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MedidoresView.tsx'), 'utf8');
+  assert.match(medidoresSrc, /id="nuevo-lote"/);
+  assert.match(medidoresSrc, /id="nueva-manzana"/);
+  assert.match(medidoresSrc, /id="nueva-cedula-catastral"/);
+  assert.match(medidoresSrc, /id="edit-lote"/);
+  assert.match(medidoresSrc, /id="edit-manzana"/);
+  assert.match(medidoresSrc, /id="edit-cedula-catastral"/);
+  assert.match(medidoresSrc, /Generar Contrato PDF/);
 });

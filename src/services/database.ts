@@ -65,6 +65,8 @@ import {
   resolverNumeroFacturaParaMostrar,
   normalizarFechaTimbradoDDMMYYYY,
   fechaTimbradoASortKey,
+  PlanCuotaConexionInput,
+  calcularPlanCuotaConexion,
 } from './facturacionHelpers';
 import { generarFotoPlaceholder } from '../utils/imageCompressor';
 import {
@@ -440,6 +442,9 @@ class DatabaseEngine {
         estado: m.estado,
         fecha_corte: m.fecha_corte,
         mora_congelada: m.mora_congelada ? Number(m.mora_congelada) : null,
+        lote: m.lote ?? null,
+        manzana: m.manzana ?? null,
+        cedula_catastral: m.cedula_catastral ?? null,
       }));
 
       const contratos: Contrato[] = (contratosRes.data || []).map((con: any) => ({
@@ -1872,6 +1877,7 @@ class DatabaseEngine {
     lecturas: Lectura[];
     facturas: Factura[];
     cargosPendientes: CargoPendiente[];
+    planesFinanciamiento: PlanFinanciamiento[];
     totalDeuda: number;
     moraCalculada: number;
     liquidacionReconexion: any;
@@ -1889,6 +1895,13 @@ class DatabaseEngine {
     const cargosPendientes = this.data.cargos_pendientes.filter(
       (c) => c.medidor_id === medidorId && c.estado === 'pendiente'
     );
+    const planesFinanciamiento = (this.data.planes_financiamiento || [])
+      .filter((p) => p.medidor_id === medidorId)
+      .sort((a, b) => {
+        if (a.estado === 'activo' && b.estado !== 'activo') return -1;
+        if (a.estado !== 'activo' && b.estado === 'activo') return 1;
+        return (b.fecha_registro || '').localeCompare(a.fecha_registro || '');
+      });
 
     const facturasImpagas = facturas.filter(
       (f) => f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada'
@@ -1914,6 +1927,7 @@ class DatabaseEngine {
       lecturas,
       facturas,
       cargosPendientes,
+      planesFinanciamiento,
       totalDeuda,
       moraCalculada,
       liquidacionReconexion: liquidacion,
@@ -6125,6 +6139,12 @@ class DatabaseEngine {
     this.data.medidores[idx] = {
       ...this.data.medidores[idx],
       ...datos,
+      lote: datos.lote !== undefined ? (datos.lote?.trim() || null) : (this.data.medidores[idx].lote ?? null),
+      manzana: datos.manzana !== undefined ? (datos.manzana?.trim() || null) : (this.data.medidores[idx].manzana ?? null),
+      cedula_catastral:
+        datos.cedula_catastral !== undefined
+          ? (datos.cedula_catastral?.trim() || null)
+          : (this.data.medidores[idx].cedula_catastral ?? null),
     };
     this.saveData(this.data);
 
@@ -6137,6 +6157,9 @@ class DatabaseEngine {
         estado: this.data.medidores[idx].estado,
         fecha_corte: this.data.medidores[idx].fecha_corte,
         mora_congelada: this.data.medidores[idx].mora_congelada,
+        lote: this.data.medidores[idx].lote ?? null,
+        manzana: this.data.medidores[idx].manzana ?? null,
+        cedula_catastral: this.data.medidores[idx].cedula_catastral ?? null,
       }).eq('id', medidorId).then(({ error }) => {
         if (error) {
           console.warn('[Supabase] Error actualizando medidor:', error);
@@ -6180,11 +6203,17 @@ class DatabaseEngine {
     }
 
     const nuevoId = generarUUID();
+    const loteLimpio = medidor.lote?.trim() || null;
+    const manzanaLimpia = medidor.manzana?.trim() || null;
+    const cedulaCatastralLimpia = medidor.cedula_catastral?.trim() || null;
     const nuevo: Medidor = {
       ...medidor,
       id: nuevoId,
       mora_congelada: null,
       fecha_corte: null,
+      lote: loteLimpio,
+      manzana: manzanaLimpia,
+      cedula_catastral: cedulaCatastralLimpia,
     };
     this.data.medidores.push(nuevo);
     this.saveData(this.data);
@@ -6202,6 +6231,9 @@ class DatabaseEngine {
         estado: nuevo.estado,
         fecha_corte: null,
         mora_congelada: 0,
+        lote: loteLimpio,
+        manzana: manzanaLimpia,
+        cedula_catastral: cedulaCatastralLimpia,
       })).then(({ error }: any) => {
         if (error) {
           console.warn('[Supabase] Error insertando medidor:', error);
@@ -6219,20 +6251,30 @@ class DatabaseEngine {
   }
 
   /**
-   * Registro asíncrono de medidor en Supabase.
-   * Valida rango, duplicados y cliente titular antes de insertar y NO muta estado local si falla.
+   * Registro asíncrono de medidor en Supabase (con plan de cuota de conexión opcional).
+   * Valida rango, duplicados, cliente titular y plan antes de insertar y NO muta estado local si falla.
    */
   public async agregarMedidorAsync(
     medidor: Omit<Medidor, 'id' | 'mora_congelada' | 'fecha_corte' | 'numero_medidor'> & {
       numero_medidor: number | string;
     },
-    options?: { clientOverride?: any }
+    options?: {
+      clientOverride?: any;
+      planCuotaConexion?: (PlanCuotaConexionInput & { registradoPor?: string }) | null;
+    }
   ): Promise<Medidor> {
     if (!medidor.cliente_id || !String(medidor.cliente_id).trim()) {
       throw new Error('Debe seleccionar un cliente titular existente.');
     }
     if (!medidor.direccion || !medidor.direccion.trim()) {
       throw new Error('Debe ingresar la dirección del terreno.');
+    }
+
+    const planCalculado = options?.planCuotaConexion
+      ? calcularPlanCuotaConexion(options.planCuotaConexion)
+      : null;
+    if (planCalculado && !planCalculado.valido) {
+      throw new Error(planCalculado.error || 'Datos inválidos para el plan de cuota de conexión.');
     }
 
     const tarifa = this.getTarifasVigentes();
@@ -6256,9 +6298,32 @@ class DatabaseEngine {
     const direccionLimpia = medidor.direccion.trim();
     const zonaFinal = medidor.zona?.trim() || 'Centro';
     const estadoFinal = medidor.estado || 'activo';
+    const loteLimpio = medidor.lote?.trim() || null;
+    const manzanaLimpia = medidor.manzana?.trim() || null;
+    const cedulaCatastralLimpia = medidor.cedula_catastral?.trim() || null;
     const nuevoId = generarUUID();
 
     const sb = options?.clientOverride ?? (isSupabaseConfigured ? supabase : null);
+
+    let registradoPorPlan = options?.planCuotaConexion?.registradoPor || 'admin';
+    if (sb && planCalculado) {
+      let registradoPorUuid: string | null = this.esUuidValido(registradoPorPlan)
+        ? registradoPorPlan
+        : null;
+      if (!registradoPorUuid) {
+        const {
+          data: { session },
+        } = await sb.auth.getSession();
+        registradoPorUuid = session?.user?.id || null;
+      }
+      if (!registradoPorUuid) {
+        throw new Error(
+          'No hay una sesión de usuario válida (UUID) para registrar el plan de cuota de conexión en Supabase.'
+        );
+      }
+      registradoPorPlan = registradoPorUuid;
+    }
+
     if (sb) {
       try {
         const { error } = await sb.from('medidores').insert({
@@ -6273,6 +6338,9 @@ class DatabaseEngine {
           estado: estadoFinal,
           fecha_corte: null,
           mora_congelada: 0,
+          lote: loteLimpio,
+          manzana: manzanaLimpia,
+          cedula_catastral: cedulaCatastralLimpia,
         });
 
         if (error) {
@@ -6297,6 +6365,70 @@ class DatabaseEngine {
       }
     }
 
+    let planCreado: PlanFinanciamiento | null = null;
+    if (planCalculado) {
+      const planId = generarUUID();
+      const fechaRegistroPlan = new Date().toISOString();
+      planCreado = {
+        id: planId,
+        medidor_id: nuevoId,
+        cliente_id: medidor.cliente_id,
+        tipo: 'cuota_conexion',
+        descripcion: planCalculado.descripcion,
+        monto_total: planCalculado.montoTotal,
+        cantidad_cuotas: planCalculado.cantidadCuotas,
+        monto_cuota: planCalculado.montoCuota,
+        periodo_inicio: planCalculado.periodoInicio,
+        cuotas_pagadas: 0,
+        estado: 'activo',
+        registrado_por: registradoPorPlan,
+        fecha_registro: fechaRegistroPlan,
+        motivo_anulacion: null,
+      };
+
+      if (sb) {
+        try {
+          const { error: planError } = await sb.from('planes_financiamiento').insert({
+            id: planCreado.id,
+            medidor_id: planCreado.medidor_id,
+            cliente_id: planCreado.cliente_id,
+            tipo: planCreado.tipo,
+            descripcion: planCreado.descripcion,
+            monto_total: planCreado.monto_total,
+            cantidad_cuotas: planCreado.cantidad_cuotas,
+            monto_cuota: planCreado.monto_cuota,
+            periodo_inicio: planCreado.periodo_inicio,
+            cuotas_pagadas: planCreado.cuotas_pagadas,
+            estado: planCreado.estado,
+            registrado_por: planCreado.registrado_por,
+            fecha_registro: planCreado.fecha_registro,
+            motivo_anulacion: null,
+          });
+
+          if (planError) {
+            try {
+              await sb.from('medidores').delete().eq('id', nuevoId);
+            } catch {
+              // ignore cleanup error
+            }
+            throw new Error(`No se pudo registrar el plan de cuota de conexión: ${planError.message}`);
+          }
+        } catch (err: any) {
+          if (err?.message?.startsWith('No se pudo registrar el plan de cuota de conexión')) {
+            throw err;
+          }
+          try {
+            await sb.from('medidores').delete().eq('id', nuevoId);
+          } catch {
+            // ignore cleanup error
+          }
+          throw new Error(
+            `No se pudo registrar el plan de cuota de conexión: ${err?.message || 'Error de conexión'}`
+          );
+        }
+      }
+    }
+
     const nuevo: Medidor = {
       id: nuevoId,
       cliente_id: medidor.cliente_id,
@@ -6309,9 +6441,18 @@ class DatabaseEngine {
       estado: estadoFinal,
       fecha_corte: null,
       mora_congelada: null,
+      lote: loteLimpio,
+      manzana: manzanaLimpia,
+      cedula_catastral: cedulaCatastralLimpia,
     };
 
     this.data.medidores.push(nuevo);
+    if (planCreado) {
+      if (!this.data.planes_financiamiento) {
+        this.data.planes_financiamiento = [];
+      }
+      this.data.planes_financiamiento.push(planCreado);
+    }
     this.saveData(this.data);
     this.notify();
     return nuevo;
@@ -6345,6 +6486,15 @@ class DatabaseEngine {
         ? Number(datos.longitud)
         : actual.longitud;
 
+    const nextLote =
+      datos.lote !== undefined ? (datos.lote?.trim() || null) : (actual.lote ?? null);
+    const nextManzana =
+      datos.manzana !== undefined ? (datos.manzana?.trim() || null) : (actual.manzana ?? null);
+    const nextCedulaCatastral =
+      datos.cedula_catastral !== undefined
+        ? (datos.cedula_catastral?.trim() || null)
+        : (actual.cedula_catastral ?? null);
+
     const actualizado: Medidor = {
       ...actual,
       ...datos,
@@ -6352,6 +6502,9 @@ class DatabaseEngine {
       zona: datos.zona !== undefined ? datos.zona : actual.zona,
       latitud: nextLat,
       longitud: nextLng,
+      lote: nextLote,
+      manzana: nextManzana,
+      cedula_catastral: nextCedulaCatastral,
     };
 
     const sb = options?.clientOverride ?? (isSupabaseConfigured ? supabase : null);
@@ -6369,6 +6522,9 @@ class DatabaseEngine {
             estado: actualizado.estado,
             fecha_corte: actualizado.fecha_corte ?? null,
             mora_congelada: actualizado.mora_congelada ?? 0,
+            lote: actualizado.lote ?? null,
+            manzana: actualizado.manzana ?? null,
+            cedula_catastral: actualizado.cedula_catastral ?? null,
           })
           .eq('id', medidorId)
           .select('id');
@@ -6842,6 +6998,152 @@ class DatabaseEngine {
     return this.data.planes_financiamiento[idx];
   }
 
+  /**
+   * Edita un plan de financiamiento activo que aún no tiene cuotas pagadas (cuotas_pagadas === 0).
+   * Recalcula monto_cuota, persiste en Supabase y actualiza la memoria local solo tras éxito remoto.
+   */
+  public async actualizarPlanFinanciamientoAsync(
+    planId: string,
+    datos: PlanCuotaConexionInput,
+    options?: { clientOverride?: any }
+  ): Promise<PlanFinanciamiento> {
+    if (!this.data.planes_financiamiento) {
+      this.data.planes_financiamiento = [];
+    }
+    const idx = this.data.planes_financiamiento.findIndex((p) => p.id === planId);
+    if (idx === -1) {
+      throw new Error('Plan de financiamiento no encontrado.');
+    }
+
+    const planActual = this.data.planes_financiamiento[idx];
+    if (planActual.estado !== 'activo') {
+      throw new Error('Solo se pueden editar planes en estado activo.');
+    }
+    if (planActual.cuotas_pagadas > 0) {
+      throw new Error('No se puede editar un plan que ya tiene cuotas pagadas.');
+    }
+
+    const calculo = calcularPlanCuotaConexion({
+      ...datos,
+      tipo: planActual.tipo,
+    });
+    if (!calculo.valido) {
+      throw new Error(calculo.error || 'Datos inválidos para actualizar el plan.');
+    }
+
+    const sb = options?.clientOverride ?? (isSupabaseConfigured ? supabase : null);
+    if (sb) {
+      try {
+        const { data: updatedRows, error } = await sb
+          .from('planes_financiamiento')
+          .update({
+            monto_total: calculo.montoTotal,
+            cantidad_cuotas: calculo.cantidadCuotas,
+            monto_cuota: calculo.montoCuota,
+            periodo_inicio: calculo.periodoInicio,
+            descripcion: calculo.descripcion,
+          })
+          .eq('id', planId)
+          .select('id');
+
+        if (error) {
+          throw new Error(`No se pudo actualizar el plan: ${error.message}`);
+        }
+        if (Array.isArray(updatedRows) && updatedRows.length === 0) {
+          throw new Error(
+            'No se pudo actualizar el plan en Supabase: el registro no existe o tu usuario no tiene permisos RLS.'
+          );
+        }
+      } catch (err: any) {
+        if (err?.message?.startsWith('No se pudo actualizar el plan')) {
+          throw err;
+        }
+        throw new Error(`No se pudo actualizar el plan: ${err?.message || 'Error de conexión'}`);
+      }
+    }
+
+    const actualizado: PlanFinanciamiento = {
+      ...planActual,
+      monto_total: calculo.montoTotal,
+      cantidad_cuotas: calculo.cantidadCuotas,
+      monto_cuota: calculo.montoCuota,
+      periodo_inicio: calculo.periodoInicio,
+      descripcion: calculo.descripcion,
+    };
+
+    this.data.planes_financiamiento[idx] = actualizado;
+    this.saveData(this.data);
+    this.notify();
+    return actualizado;
+  }
+
+  /**
+   * Anula un plan de financiamiento cambiando su estado a 'anulado' en Supabase y memoria local.
+   * No muta memoria local si la operación remota falla.
+   */
+  public async anularPlanFinanciamientoAsync(
+    planId: string,
+    motivo?: string,
+    options?: { clientOverride?: any }
+  ): Promise<PlanFinanciamiento> {
+    if (!this.data.planes_financiamiento) {
+      this.data.planes_financiamiento = [];
+    }
+    const idx = this.data.planes_financiamiento.findIndex((p) => p.id === planId);
+    if (idx === -1) {
+      throw new Error('Plan de financiamiento no encontrado.');
+    }
+
+    const planActual = this.data.planes_financiamiento[idx];
+    if (planActual.estado === 'anulado') {
+      throw new Error('El plan ya se encuentra anulado.');
+    }
+    if (planActual.estado === 'completado') {
+      throw new Error('No se puede anular un plan que ya fue completado.');
+    }
+
+    const motivoFinal = (motivo || '').trim() || 'Anulado por operador desde ficha del medidor';
+
+    const sb = options?.clientOverride ?? (isSupabaseConfigured ? supabase : null);
+    if (sb) {
+      try {
+        const { data: updatedRows, error } = await sb
+          .from('planes_financiamiento')
+          .update({
+            estado: 'anulado',
+            motivo_anulacion: motivoFinal,
+          })
+          .eq('id', planId)
+          .select('id');
+
+        if (error) {
+          throw new Error(`No se pudo anular el plan: ${error.message}`);
+        }
+        if (Array.isArray(updatedRows) && updatedRows.length === 0) {
+          throw new Error(
+            'No se pudo anular el plan en Supabase: el registro no existe o tu usuario no tiene permisos RLS.'
+          );
+        }
+      } catch (err: any) {
+        if (err?.message?.startsWith('No se pudo anular el plan')) {
+          throw err;
+        }
+        throw new Error(`No se pudo anular el plan: ${err?.message || 'Error de conexión'}`);
+      }
+    }
+
+    const anulado: PlanFinanciamiento = {
+      ...planActual,
+      estado: 'anulado',
+      motivo_anulacion: motivoFinal,
+    };
+
+    this.data.planes_financiamiento[idx] = anulado;
+    this.saveData(this.data);
+    this.notify();
+    return anulado;
+  }
+
   public getCargos(params?: {
     page?: number;
     limit?: number;
@@ -7254,6 +7556,10 @@ class DatabaseEngine {
     return this.filtrarFacturasEnriquecidas(params);
   }
 
+  public getFacturasPorMedidor(medidorId: string): Factura[] {
+    return this.data.facturas.filter((f) => f.medidor_id === medidorId);
+  }
+
   public getPagosPorFactura(facturaId: string): (Pago & { cobradorNombre: string })[] {
     return this.data.pagos
       .filter((p) => p.factura_id === facturaId)
@@ -7476,11 +7782,16 @@ class DatabaseEngine {
     };
   }
 
-  public getClienteContratoParaPdf(clienteId: string): {
+  public getClienteContratoParaPdf(
+    clienteId: string,
+    medidorId?: string
+  ): {
     cliente: Cliente;
     contrato: Contrato;
+    medidor?: Medidor;
     medidores: Medidor[];
     tarifa: TarifaConfig;
+    tarifas: TarifaConfig;
   } | null {
     const cliente = this.data.clientes.find((c) => c.id === clienteId || c.documento === clienteId);
     if (!cliente) return null;
@@ -7496,12 +7807,17 @@ class DatabaseEngine {
       };
     }
     const medidores = this.data.medidores.filter((m) => m.cliente_id === cliente.id);
+    const medidor = medidorId
+      ? medidores.find((m) => m.id === medidorId) ?? medidores[0]
+      : medidores[0];
     const tarifa = this.getTarifasVigentes();
     return {
       cliente,
       contrato,
+      medidor,
       medidores,
       tarifa,
+      tarifas: tarifa,
     };
   }
 

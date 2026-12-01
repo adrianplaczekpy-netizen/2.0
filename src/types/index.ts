@@ -50,6 +50,9 @@ export interface Medidor {
   numero_medidor_anterior?: number | null;
   lectura_inicial_reconexion?: number | null;
   observaciones_reconexion?: string | null;
+  lote?: string | null;
+  manzana?: string | null;
+  cedula_catastral?: string | null;
 }
 
 export interface OpcionesReconexion {

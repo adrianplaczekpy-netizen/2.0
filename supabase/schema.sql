@@ -196,8 +196,15 @@ CREATE TABLE IF NOT EXISTS public.medidores (
     estado VARCHAR(20) NOT NULL DEFAULT 'activo' CHECK (estado IN ('activo', 'moroso', 'pendiente_corte', 'cortado', 'retirado')),
     fecha_corte DATE,
     mora_congelada INTEGER DEFAULT 0, -- Se congela al pasar a cortado
+    lote VARCHAR(50),
+    manzana VARCHAR(50),
+    cedula_catastral VARCHAR(100),
     created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc', NOW())
 );
+
+ALTER TABLE public.medidores ADD COLUMN IF NOT EXISTS lote VARCHAR(50);
+ALTER TABLE public.medidores ADD COLUMN IF NOT EXISTS manzana VARCHAR(50);
+ALTER TABLE public.medidores ADD COLUMN IF NOT EXISTS cedula_catastral VARCHAR(100);
 
 -- ---------------------------------------------------------------------
 -- 4. TABLA DE CONTRATOS PRIVADOS

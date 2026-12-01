@@ -49,11 +49,22 @@ serve(async (req) => {
 
     const { data: tarifaVigente } = await supabase
       .from("tarifas")
-      .select("timbrado, timbrado_inicio_vigencia, timbrado_fin_vigencia")
+      .select("*")
       .order("vigente_desde", { ascending: false })
       .order("fecha_creacion", { ascending: false })
       .limit(1)
       .maybeSingle();
+
+    const formatGs = (monto: number) =>
+      `${Math.round(monto || 0).toLocaleString("es-PY").replace(/,/g, ".")} Gs.`;
+
+    const montoMinimo = Number(tarifaVigente?.monto_minimo_consumo ?? 36000);
+    const consumoMinM3 = Number(tarifaVigente?.consumo_minimo_m3 ?? 9);
+    const precioM3 = Number(tarifaVigente?.precio_m3 ?? 4000);
+    const montoMoraFijo = Number(tarifaVigente?.monto_mora_fijo ?? 3000);
+    const montoReconexion = Number(tarifaVigente?.monto_reconexion ?? 60000);
+    const erssanPct = Number(tarifaVigente?.erssan_porcentaje ?? 2);
+    const diaTercera = Number(tarifaVigente?.dia_vencimiento_tercera_boleta ?? 11);
 
     const timbradoActual = String(tarifaVigente?.timbrado || "").trim() || "19148339";
     const inicioVigActual = String(tarifaVigente?.timbrado_inicio_vigencia || "").trim() || "01/10/2026";
@@ -61,9 +72,17 @@ serve(async (req) => {
 
     const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
     const pageWidth = 210;
+    const pageHeight = 297;
     const margin = 20;
     const contentWidth = pageWidth - margin * 2;
     let y = 14;
+
+    const asegurarEspacio = (altoNecesario: number) => {
+      if (y + altoNecesario > pageHeight - 16) {
+        doc.addPage();
+        y = 18;
+      }
+    };
 
     const logoW = 42;
     const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
@@ -93,54 +112,84 @@ serve(async (req) => {
     doc.text(`Fecha de Emisión: ${fecha} • Contrato N°: CON-${cliente.documento}`, pageWidth / 2, y, { align: "center" });
 
     y += 8;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.text("1. PARTES INTERVINIENTES", margin, y);
-    y += 4.5;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
-    const line1 = doc.splitTextToSize("PRESTADOR: SERVICIO DE AGUA POTABLE - POZO ARTESIANO SAN GABRIEL (de LEO PLACZEK e HIJA), con RUC 3950638-0, ubicado en Fracción San Gabriel, Mboi'y - Itauguá, Paraguay.", contentWidth);
-    doc.text(line1, margin, y);
-    y += line1.length * 4.2 + 2;
+    const medidorIdParam = url.searchParams.get("medidorId");
+    const medidoresList = cliente.medidores || [];
+    const med = medidorIdParam
+      ? medidoresList.find((m: any) => m.id === medidorIdParam) || medidoresList[0]
+      : medidoresList[0];
 
-    const line2 = doc.splitTextToSize(`USUARIO: ${cliente.nombre_completo}, C.I. N° ${cliente.documento}, domicilio en ${cliente.direccion}, Tel: ${cliente.telefono || "--"}, Email: ${cliente.email || "--"}.`, contentWidth);
-    doc.text(line2, margin, y);
-    y += line2.length * 4.2 + 4;
+    const lote = String(med?.lote || "").trim();
+    const manzana = String(med?.manzana || "").trim();
+    const cedulaCatastral = String(med?.cedula_catastral || "").trim();
 
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.text("2. OBJETO DEL CONTRATO", margin, y);
-    y += 4.5;
-    const med = (cliente.medidores || [])[0];
-    const line3 = doc.splitTextToSize(`Prestación continua del servicio de agua potable en el medidor N° ${med?.numero_medidor || "a ser asignado"} ubicado en ${med?.direccion || cliente.direccion}, bajo normas ERSSAN.`, contentWidth);
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
-    doc.text(line3, margin, y);
-    y += line3.length * 4.2 + 4;
-
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.text("3. CONDICIONES TARIFARIAS VIGENTES (ERSSAN)", margin, y);
-    y += 4.5;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
-    const clausulas = [
-      "• Consumo mínimo: 36.000 Gs. por hasta 9 m³ mensuales.",
-      "• Precio m³ excedente: 4.000 Gs. por cada metro cúbico sobre el mínimo.",
-      "• Recargo por mora: 3.000 Gs. fijo por boleta vencida impaga (no es porcentaje).",
-      "• Vencimiento de boletas: Último día del mes (1ra y 2da boleta); día 11 (3ra boleta).",
-      "• Corte de servicio: 3 boletas vencidas impagas tras el día 11. Mora congelada en el corte.",
-      "• Tasa de reconexión: 60.000 Gs. más regularización de deuda acumulada.",
-      "• Canon ERSSAN: 2% sobre los conceptos facturados.",
-    ];
-    for (const c of clausulas) {
-      doc.text(c, margin, y);
-      y += 4.5;
+    let segmentoLoteManzana = "";
+    if (lote && manzana) {
+      segmentoLoteManzana = `, en el Lote N° ${lote} Manzana ${manzana}`;
+    } else if (lote) {
+      segmentoLoteManzana = `, en el Lote N° ${lote}`;
+    } else if (manzana) {
+      segmentoLoteManzana = `, en la Manzana ${manzana}`;
     }
+    const segmentoCatastral = cedulaCatastral
+      ? ` con cuenta corriente catastral N° ${cedulaCatastral}`
+      : "";
 
-    y += 18;
+    const intro = `El señor Leo Placzek e Hija con C.I. N° 1.977.724, en carácter de propietarios y administradores de la empresa abastecedora de agua potable, Pozo Artesiano San Gabriel, Mboi'y - Itauguá, y por la otra parte el usuario señor(a) ${cliente.nombre_completo} con C.I. N° ${cliente.documento}, domiciliado en ${cliente.direccion}${segmentoLoteManzana}${segmentoCatastral}, convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.`;
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    const introLines = doc.splitTextToSize(intro, contentWidth);
+    doc.text(introLines, margin, y);
+    y += introLines.length * 4.2 + 4.5;
+
+    const escribirClausula = (titulo: string, parrafos: string[]) => {
+      asegurarEspacio(12);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.8);
+      doc.text(titulo, margin, y);
+      y += 4.2;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.3);
+      for (const p of parrafos) {
+        const lp = doc.splitTextToSize(p, contentWidth);
+        asegurarEspacio(lp.length * 4 + 2);
+        doc.text(lp, margin, y);
+        y += lp.length * 4 + 1;
+      }
+      y += 2;
+    };
+
+    escribirClausula("CLÁUSULA 1. OBJETO DEL CONTRATO", [
+      `Prestación continua del servicio de agua potable en el medidor N° ${med?.numero_medidor || "a ser asignado"} ubicado en ${med?.direccion || cliente.direccion}, bajo normas ERSSAN.`,
+    ]);
+    escribirClausula("CLÁUSULA 2. CUSTODIA DEL MEDIDOR", [
+      "El usuario se obliga a custodiar el medidor instalado y abstenerse de manipular o alterar las conexiones de la red.",
+    ]);
+    escribirClausula("CLÁUSULA 3. TARIFAS", [
+      `• CERO CONSUMO A 0,99 M³: ${formatGs(montoMinimo)} mensuales.`,
+      `• CONSUMO DE 1 M³ A ${consumoMinM3} M³: ${formatGs(montoMinimo)} mensuales.`,
+      `• M³ EXCEDENTES (desde ${consumoMinM3 + 1} m³): ${formatGs(precioM3)} por cada m³ adicional.`,
+      `• Canon ERSSAN: ${erssanPct}% sobre los conceptos facturados.`,
+    ]);
+    escribirClausula("CLÁUSULA 4. LECTURA Y FACTURACIÓN", [
+      "La lectura del consumo se realizará mensualmente con emisión de boleta detallada.",
+    ]);
+    escribirClausula("CLÁUSULA 5. VENCIMIENTO DE PAGO", [
+      `1ra y 2da boleta vencen el último día del mes; la 3ra boleta vence el día ${diaTercera} del mes.`,
+    ]);
+    escribirClausula("CLÁUSULA 6. MORA", [
+      `El atraso en el pago generará un recargo fijo de ${formatGs(montoMoraFijo)} por boleta vencida impaga.`,
+    ]);
+    escribirClausula("CLÁUSULA 7. PÉRDIDAS INTERNAS", [
+      "Las instalaciones posteriores al medidor son responsabilidad exclusiva del usuario.",
+    ]);
+    escribirClausula("CLÁUSULA 8. SUSPENSIÓN Y RECONEXIÓN", [
+      `3 boletas impagas tras el día ${diaTercera} facultan el corte del servicio con mora congelada. Costo de reconexión: ${formatGs(montoReconexion)}.`,
+    ]);
+
+    asegurarEspacio(42);
+    y += 6;
     doc.text(`Lugar y Fecha: Mboi'y, Itauguá, Paraguay — ${fecha}`, margin, y);
-    y += 24;
+    y += 20;
 
     const anchoFirma = 65;
     doc.setLineWidth(0.3);

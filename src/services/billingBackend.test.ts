@@ -21,7 +21,7 @@ import {
 } from './billingRules';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Medidor, Factura, CargoPendiente, PlanFinanciamiento, Lectura, TarifaConfig } from '../types';
+import { Cliente, DetalleFactura, Medidor, Factura, CargoPendiente, PlanFinanciamiento, Lectura, TarifaConfig } from '../types';
 import { db } from './database';
 import { AuthProvider } from '../context/AuthContext';
 import fs from 'node:fs';
@@ -32,6 +32,7 @@ import { FacturacionView } from '../components/FacturacionView';
 import {
   esBufferPdfValido,
   generarBoletaPDF,
+  generarBoletaTermica80mm,
   generarComprobantePagoPDF,
   generarContratoPDF,
   limpiarDescripcionConceptoPDF,
@@ -45,6 +46,7 @@ import {
 import { LOGO_PNG_BASE64 } from '../assets/logoData';
 import {
   calcularIva10Incluido,
+  contarBoletasVencidasAnteriores,
   generarSiguienteNumeroRecibo4Digitos,
 } from './facturacionHelpers';
 
@@ -546,7 +548,7 @@ test('9. Plan de cuota de conexión se incluye si está activo (y no se incremen
   const detPlan = fac?.detalles?.find((d) => d.concepto === 'cuota_conexion');
   assert.ok(detPlan, 'Debe incluir concepto cuota_conexion');
   assert.equal(detPlan?.monto, 30000);
-  assert.equal(detPlan?.descripcion, 'Cuota de conexión (cuota 1 de 4)');
+  assert.equal(detPlan?.descripcion, 'Cuota de conexión (1 de 4)');
 
   // Regla crítica: Las cuotas_pagadas NO aumentan al emitir la factura
   assert.equal(plan.cuotas_pagadas, 0);
@@ -4008,4 +4010,661 @@ test('44. PDFs de Factura Legal (boleta, comprobante y contrato) reflejan timbra
   assert.ok(contratoRaw.includes('15/11/2026'));
   assert.ok(contratoRaw.includes('15/11/2027'));
 });
+
+test('50. generarBoletaTermica80mm genera ticket vertical 80mm completo sin datos fiscales y FacturaDetalleModal muestra botón Imprimir Ticket 80mm', () => {
+  const cli = {
+    id: 'cli-termica-80',
+    nombre_completo: 'María Fernanda Benítez',
+    documento: '4567890-1',
+    direccion: 'Calle San Gabriel c/ Ruta 2 Km 27',
+    telefono: '0981999888',
+    email: 'maria.benitez@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-termica-80',
+    cliente_id: cli.id,
+    numero_medidor: 88,
+    zona: 'San Gabriel Norte',
+    direccion: 'Lote 14 Manzana 3 Fracción San Gabriel',
+  };
+  const fac: Factura = {
+    id: 'fac-termica-80',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-11',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-31',
+    estado: 'pendiente',
+    total: 85680,
+    saldo_pendiente: 85680,
+    saldo: 85680,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 15,
+    numero_factura: '001-002-0000150',
+    lectura_anterior: 120,
+    lectura_actual: 132,
+    consumo_m3: 12,
+    detalles: [
+      {
+        id: 'det-t1',
+        factura_id: 'fac-termica-80',
+        concepto: 'consumo_agua',
+        descripcion: 'Consumo de agua potable (12 m3)',
+        monto: 48000,
+      },
+      {
+        id: 'det-t2',
+        factura_id: 'fac-termica-80',
+        concepto: 'deuda_anterior',
+        descripcion: 'Deuda anterior pendiente',
+        monto: 30000,
+      },
+      {
+        id: 'det-t3',
+        factura_id: 'fac-termica-80',
+        concepto: 'mora',
+        descripcion: 'Recargo por mora',
+        monto: 6000,
+      },
+      {
+        id: 'det-t4',
+        factura_id: 'fac-termica-80',
+        concepto: 'erssan',
+        descripcion: 'Aporte Ley ERSSAN (2%)',
+        monto: 1680,
+      },
+    ],
+  };
+
+  // A) Ticket con 4 conceptos (>= 3)
+  const doc80 = generarBoletaTermica80mm({
+    factura: fac,
+    cliente: cli,
+    medidor: med,
+    detalles: fac.detalles,
+  });
+
+  assert.equal(doc80.getNumberOfPages(), 1, 'El ticket térmico 80mm debe renderizarse en 1 sola página continua');
+  assert.equal(Math.round(doc80.internal.pageSize.getWidth()), 80, 'El ancho del ticket debe ser exactamente 80 mm');
+  assert.ok(doc80.internal.pageSize.getHeight() >= 100, 'El alto dinámico del ticket debe alojar todo el contenido');
+
+  const blob80 = pdfDocToValidBlob(doc80);
+  assert.equal(blob80.type, 'application/pdf');
+  const raw80 = Buffer.from(doc80.output('arraybuffer')).toString('latin1');
+  assert.ok(esBufferPdfValido(doc80.output('arraybuffer')));
+
+  // Elementos obligatorios en el ticket
+  assert.ok(raw80.includes('Cliente:'));
+  assert.ok(raw80.includes('Documento:'));
+  assert.ok(raw80.includes('4567890-1'));
+  assert.ok(raw80.includes('Medidor:'));
+  assert.ok(raw80.includes('88'));
+  assert.ok(raw80.includes('Zona:'));
+  assert.ok(raw80.includes('San Gabriel Norte'));
+  assert.ok(raw80.includes('2026-12-01'));
+  assert.ok(raw80.includes('2026-12-31'));
+  assert.ok(raw80.includes('CONSUMO: 2026-11'));
+  assert.ok(raw80.includes('Lectura Anterior: 120'));
+  assert.ok(raw80.includes('Lectura Actual: 132'));
+  assert.ok(raw80.includes('Consumo: 12'));
+  assert.ok(raw80.includes('CONCEPTO'));
+  assert.ok(raw80.includes('MONTO'));
+  assert.ok(raw80.includes('CONSUMO DE AGUA POTABLE'));
+  assert.ok(raw80.includes('DEUDA ANTERIOR PENDIENTE'));
+  assert.ok(raw80.includes('RECARGO POR MORA'));
+  assert.ok(raw80.includes('APORTE LEY ERSSAN'));
+  assert.ok(raw80.includes('TOTAL A PAGAR'));
+  assert.ok(raw80.includes('85.680 Gs.'));
+  assert.ok(raw80.includes('Pozo Artesiano San Gabriel'));
+  assert.ok(raw80.includes('de LEO PLACZEK e HIJA'));
+  assert.ok(raw80.includes('Itaugu'));
+  assert.ok(raw80.includes('Dudas y consultas:'));
+  assert.ok(raw80.includes('0986 977 631'));
+
+  // Elementos prohibidos que NO deben aparecer en el ticket 80mm
+  assert.ok(!raw80.includes('del terreno:'), 'El ticket 80mm no debe incluir Dirección del terreno');
+  assert.ok(!raw80.includes('Regulado por ERSSAN'), 'El ticket 80mm no debe incluir Regulado por ERSSAN');
+  assert.ok(!raw80.includes('RUC:'), 'El ticket 80mm no debe incluir RUC');
+  assert.ok(!raw80.includes('TIMBRADO'), 'El ticket 80mm no debe incluir Timbrado');
+  assert.ok(!raw80.includes('Inicio Vigencia'), 'El ticket 80mm no debe incluir Inicio Vigencia');
+  assert.ok(!raw80.includes('Fin Vigencia'), 'El ticket 80mm no debe incluir Fin Vigencia');
+  assert.ok(!raw80.includes('Factura N'), 'El ticket 80mm no debe incluir Factura N°');
+  assert.ok(!raw80.includes('001-002-0000150'), 'El ticket 80mm no debe incluir número de factura legal');
+  assert.ok(!raw80.includes('Facturado:'), 'El ticket 80mm no debe incluir Período Facturado');
+  assert.ok(!raw80.includes('IVA 10%'), 'El ticket 80mm no debe incluir IVA 10%');
+  assert.ok(!raw80.includes('SIN VALOR FISCAL'), 'El ticket 80mm no debe incluir SIN VALOR FISCAL');
+
+  // B) Ticket con 2 conceptos (< 3): no dibuja líneas divisorias extra entre filas
+  const doc80Simple = generarBoletaTermica80mm({
+    factura: {
+      ...fac,
+      total: 36720,
+      detalles: fac.detalles?.slice(0, 1).concat(fac.detalles[3]),
+    },
+    cliente: cli,
+    medidor: med,
+  });
+  const raw80Simple = Buffer.from(doc80Simple.output('arraybuffer')).toString('latin1');
+  assert.ok(doc80Simple.internal.pageSize.getHeight() < doc80.internal.pageSize.getHeight());
+  assert.ok(!raw80Simple.includes('DEUDA ANTERIOR'));
+
+  // C) UI FacturaDetalleModal incluye el botón "Imprimir Ticket 80mm"
+  const origGetFacturaPorId = db.getFacturaPorId.bind(db);
+  const origGetPagosPorFactura = db.getPagosPorFactura.bind(db);
+  const origGetPagosPorMedidor = db.getPagosPorMedidor.bind(db);
+  try {
+    (db as any).getFacturaPorId = () => ({
+      factura: fac,
+      cliente: cli,
+      medidor: med,
+      lectura: {
+        id: 'lec-termica-80',
+        medidor_id: med.id,
+        periodo: '2026-11',
+        lectura_anterior: 120,
+        lectura_actual: 132,
+        consumo_m3: 12,
+        fecha_lectura: '2026-11-30',
+        estado: 'confirmada',
+        usuario_id: 'u1',
+      },
+      tarifa: TARIFAS_DEFAULT,
+    });
+    (db as any).getPagosPorFactura = () => [];
+    (db as any).getPagosPorMedidor = () => [];
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        AuthProvider,
+        null,
+        React.createElement(FacturaDetalleModal, {
+          facturaId: fac.id,
+          onClose: () => {},
+          onNotify: () => {},
+        })
+      )
+    );
+    assert.ok(html.includes('Imprimir Ticket 80mm'), 'FacturaDetalleModal debe renderizar el botón Imprimir Ticket 80mm');
+    assert.ok(html.includes('Descargar PDF'), 'FacturaDetalleModal debe conservar el botón Descargar PDF');
+  } finally {
+    (db as any).getFacturaPorId = origGetFacturaPorId;
+    (db as any).getPagosPorFactura = origGetPagosPorFactura;
+    (db as any).getPagosPorMedidor = origGetPagosPorMedidor;
+  }
+});
+
+test('51. generarBoletaTermica80mm muestra ÚLTIMO AVISO (1 vencida anterior), DESCONEXIÓN (2 vencidas anteriores) y ningún aviso si está al día, sin afectar A4/A5', () => {
+  const cli = {
+    id: 'cli-avisos-80',
+    nombre_completo: 'Carlos Alberto Rojas',
+    documento: '2345678',
+    direccion: 'San Gabriel Centro',
+    telefono: '0981222333',
+    email: 'carlos@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-avisos-80',
+    cliente_id: cli.id,
+    numero_medidor: 95,
+    zona: 'Centro',
+    direccion: 'San Gabriel Centro',
+  };
+
+  const facActual: Factura = {
+    id: 'fac-2026-12',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-11',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-31',
+    estado: 'pendiente',
+    total: 40000,
+    saldo_pendiente: 40000,
+    saldo: 40000,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 10,
+    numero_factura: '001-002-0000195',
+    lectura_anterior: 50,
+    lectura_actual: 60,
+    consumo_m3: 10,
+  };
+
+  const facSepPagada: Factura = {
+    ...facActual,
+    id: 'fac-2026-09',
+    periodo_consumo: '2026-08',
+    periodo_facturado: '2026-09',
+    estado: 'pagada',
+  };
+  const facOctVencida: Factura = {
+    ...facActual,
+    id: 'fac-2026-10',
+    periodo_consumo: '2026-09',
+    periodo_facturado: '2026-10',
+    estado: 'vencida',
+  };
+  const facNovVencida: Factura = {
+    ...facActual,
+    id: 'fac-2026-11',
+    periodo_consumo: '2026-10',
+    periodo_facturado: '2026-11',
+    estado: 'vencida',
+  };
+  const facEneFuturaVencida: Factura = {
+    ...facActual,
+    id: 'fac-2027-01',
+    periodo_consumo: '2026-12',
+    periodo_facturado: '2027-01',
+    estado: 'vencida',
+  };
+
+  const facOctPendienteVencidaPorFecha: Factura = {
+    ...facActual,
+    id: 'fac-2026-10-pend',
+    periodo_consumo: '2026-09',
+    periodo_facturado: '2026-10',
+    fecha_vencimiento: '2026-10-31',
+    estado: 'pendiente',
+  };
+
+  // Verificar conteo puro (ignora pagadas y períodos futuros/iguales; cuenta vencida y refinanciada)
+  const facOctRefinanciada: Factura = {
+    ...facOctVencida,
+    id: 'fac-2026-10-ref',
+    estado: 'refinanciada',
+  };
+  const facNovRefinanciada: Factura = {
+    ...facNovVencida,
+    id: 'fac-2026-11-ref',
+    estado: 'refinanciada',
+  };
+
+  assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facActual, facEneFuturaVencida], facActual), 0);
+  assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facOctVencida, facActual, facEneFuturaVencida], facActual), 1);
+  assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facOctRefinanciada, facActual], facActual), 1);
+  assert.equal(
+    contarBoletasVencidasAnteriores([facSepPagada, facOctPendienteVencidaPorFecha, facActual], facActual, new Date('2026-11-30')),
+    1
+  );
+  assert.equal(
+    contarBoletasVencidasAnteriores([facSepPagada, facOctVencida, facNovVencida, facActual, facEneFuturaVencida], facActual),
+    2
+  );
+  assert.equal(
+    contarBoletasVencidasAnteriores([facSepPagada, facOctRefinanciada, facNovRefinanciada, facActual], facActual),
+    2
+  );
+
+  // Caso 0: Sin boletas vencidas/refinanciadas anteriores -> sin avisos
+  const doc0 = generarBoletaTermica80mm({
+    factura: facActual,
+    cliente: cli,
+    medidor: med,
+    facturasMedidor: [facSepPagada, facActual],
+  });
+  const raw0 = Buffer.from(doc0.output('arraybuffer')).toString('latin1');
+  assert.ok(!raw0.includes('LTIMO AVISO'), 'Sin vencidas/refinanciadas anteriores no debe mostrar ÚLTIMO AVISO');
+  assert.ok(!raw0.includes('DESCONEXI'), 'Sin vencidas/refinanciadas anteriores no debe mostrar DESCONEXIÓN');
+
+  // Caso 1: 1 boleta refinanciada anterior -> ÚNICAMENTE "ÚLTIMO AVISO" (sin fecha)
+  const doc1 = generarBoletaTermica80mm({
+    factura: facActual,
+    cliente: cli,
+    medidor: med,
+    facturasMedidor: [facSepPagada, facOctRefinanciada, facActual],
+  });
+  const raw1 = Buffer.from(doc1.output('arraybuffer')).toString('latin1');
+  assert.ok(raw1.includes('LTIMO AVISO'), 'Con 1 refinanciada anterior debe mostrar ÚLTIMO AVISO');
+  assert.ok(!raw1.includes('DESCONEXI'), 'Con 1 refinanciada anterior no debe mostrar DESCONEXIÓN');
+  assert.equal(doc1.getNumberOfPages(), 1);
+
+  // Caso 2: 2 boletas anteriores (refinanciada + vencida) -> ÚNICAMENTE "DESCONEXIÓN: [FECHA VENCIMIENTO]"
+  const doc2 = generarBoletaTermica80mm({
+    factura: facActual,
+    cliente: cli,
+    medidor: med,
+    facturasMedidor: [facSepPagada, facOctRefinanciada, facNovVencida, facActual],
+  });
+  const raw2 = Buffer.from(doc2.output('arraybuffer')).toString('latin1');
+  assert.ok(raw2.includes('2026-12-11'), 'Con 2 vencidas/refinanciadas anteriores debe mostrar DESCONEXIÓN con el día 11 del período facturado');
+  assert.ok(raw2.includes('DESCONEXI'), 'Con 2 vencidas anteriores debe mostrar DESCONEXIÓN');
+  assert.ok(!raw2.includes('LTIMO AVISO'), 'Con 2 vencidas anteriores no debe mostrar ÚLTIMO AVISO');
+  assert.equal(doc2.getNumberOfPages(), 1);
+
+  // Verificar que A4 (generarBoletaPDF) y A5 (generarComprobantePagoPDF) NO muestran "ÚLTIMO AVISO"
+  const docA4 = generarBoletaPDF({ factura: facActual, cliente: cli, medidor: med });
+  const rawA4 = Buffer.from(docA4.output('arraybuffer')).toString('latin1');
+  assert.ok(!rawA4.includes('LTIMO AVISO'));
+
+  const docA5 = generarComprobantePagoPDF({
+    factura: facActual,
+    cliente: cli,
+    medidor: med,
+    montoAbonado: 40000,
+    saldoRestante: 0,
+  });
+  const rawA5 = Buffer.from(docA5.output('arraybuffer')).toString('latin1');
+  assert.ok(!rawA5.includes('LTIMO AVISO'));
+});
+
+test('52. limpiarDescripcionConceptoPDF y PDFs A4/A5/80mm conservan número de cuota (X de Y) para cuota_conexion y perdida_financiada', () => {
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Cuota de conexión (2 de 20)', 'cuota_conexion'),
+    'CUOTA DE CONEXIÓN (2 DE 20)'
+  );
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Cuota de conexión (Cuota 3 de 6)', 'cuota_conexion'),
+    'CUOTA DE CONEXIÓN (3 DE 6)'
+  );
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Pérdida financiada (2 de 5)', 'perdida_financiada'),
+    'PÉRDIDA FINANCIADA (2 DE 5)'
+  );
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Pérdida financiada (cuota 2 de 5)', 'perdida_financiada'),
+    'PÉRDIDA FINANCIADA (2 DE 5)'
+  );
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Consumo de agua (12 m³)', 'consumo_agua'),
+    'CONSUMO DE AGUA'
+  );
+
+  const cli: Cliente = {
+    id: 'cli-pdf-52',
+    nombre_completo: 'Marcos Giménez',
+    documento: '3.456.789',
+    direccion: 'Fracción San Gabriel',
+    telefono: '0981222333',
+    email: 'marcos@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-pdf-52',
+    cliente_id: cli.id,
+    numero_medidor: 520,
+  };
+  const detalles: DetalleFactura[] = [
+    {
+      id: 'd1',
+      factura_id: 'fac-pdf-52',
+      concepto: 'consumo_agua',
+      descripcion: 'Consumo de agua (14 m³)',
+      monto: 56000,
+    },
+    {
+      id: 'd2',
+      factura_id: 'fac-pdf-52',
+      concepto: 'cuota_conexion',
+      descripcion: 'Cuota de conexión (2 de 20)',
+      monto: 80000,
+    },
+    {
+      id: 'd3',
+      factura_id: 'fac-pdf-52',
+      concepto: 'perdida_financiada',
+      descripcion: 'Pérdida financiada (cuota 2 de 4)',
+      monto: 15000,
+    },
+    {
+      id: 'd4',
+      factura_id: 'fac-pdf-52',
+      concepto: 'erssan',
+      descripcion: 'ERSSAN 2%',
+      monto: 3020,
+    },
+  ];
+  const fac: Factura = {
+    id: 'fac-pdf-52',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-11',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-31',
+    estado: 'pendiente',
+    total: 154020,
+    saldo_pendiente: 154020,
+    saldo: 154020,
+    monto_pagado: 0,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 1,
+    numero_factura: '001-002-0000520',
+    lectura_anterior: 10,
+    lectura_actual: 24,
+    consumo_m3: 14,
+    detalles,
+  };
+
+  const extraerLineasPdf = (raw: string) =>
+    Array.from(raw.matchAll(/\(((?:\\.|[^()\\])*)\)\s*Tj/g)).map((m) =>
+      m[1].replace(/\\\(/g, '(').replace(/\\\)/g, ')').replace(/\\\\/g, '\\')
+    );
+
+  // A4
+  const textoA4 = extraerLineasPdf(
+    Buffer.from(
+      generarBoletaPDF({ factura: fac, cliente: cli, medidor: med, detalles }).output('arraybuffer')
+    ).toString('latin1')
+  )
+    .join(' ')
+    .replace(/\s+/g, ' ');
+  assert.ok(textoA4.includes('(2 DE 20)'), 'A4 debe conservar (2 DE 20)');
+  assert.ok(textoA4.includes('(2 DE 4)'), 'A4 debe normalizar (cuota 2 de 4) a (2 DE 4)');
+  assert.ok(!textoA4.includes('(CUOTA 2 DE 4)'), 'A4 no debe incluir la palabra CUOTA dentro del paréntesis');
+  assert.ok(!textoA4.includes('(14 M'), 'A4 debe seguir limpiando m³ de consumo');
+
+  // A5 (Comprobante de pago)
+  const textoA5 = extraerLineasPdf(
+    Buffer.from(
+      generarComprobantePagoPDF({
+        factura: fac,
+        cliente: cli,
+        medidor: med,
+        detalles,
+        montoAbonado: fac.total,
+        saldoRestante: 0,
+      }).output('arraybuffer')
+    ).toString('latin1')
+  )
+    .join(' ')
+    .replace(/\s+/g, ' ');
+  assert.ok(textoA5.includes('(2 DE 20)'), 'A5 debe conservar (2 DE 20)');
+  assert.ok(textoA5.includes('(2 DE 4)'), 'A5 debe normalizar (cuota 2 de 4) a (2 DE 4)');
+  assert.ok(!textoA5.includes('(CUOTA 2 DE 4)'), 'A5 no debe incluir la palabra CUOTA dentro del paréntesis');
+  assert.ok(!textoA5.includes('(14 M'), 'A5 debe seguir limpiando m³ de consumo');
+
+  // Ticket térmico 80mm: cuota_conexion y perdida_financiada en 2 líneas separadas y sin paréntesis
+  const lineas80 = extraerLineasPdf(
+    Buffer.from(
+      generarBoletaTermica80mm({ factura: fac, cliente: cli, medidor: med, detalles }).output('arraybuffer')
+    ).toString('latin1')
+  );
+  const texto80 = lineas80.join(' ').replace(/\s+/g, ' ');
+  assert.ok(lineas80.some((l) => l.includes('CUOTA DE CONEXI')), 'Ticket 80mm debe imprimir CUOTA DE CONEXIÓN en línea propia');
+  assert.ok(lineas80.includes('2 DE 20'), 'Ticket 80mm debe imprimir 2 DE 20 en la segunda línea sin paréntesis');
+  assert.ok(lineas80.some((l) => l.includes('RDIDA FINANCIADA')), 'Ticket 80mm debe imprimir PÉRDIDA FINANCIADA en línea propia');
+  assert.ok(lineas80.includes('2 DE 4'), 'Ticket 80mm debe imprimir 2 DE 4 en la segunda línea sin paréntesis');
+  assert.ok(!texto80.includes('(2 DE 20)'), 'Ticket 80mm no debe incluir paréntesis en la cuota de conexión');
+  assert.ok(!texto80.includes('(2 DE 4)'), 'Ticket 80mm no debe incluir paréntesis en la pérdida financiada');
+  assert.ok(!texto80.includes('(14 M'), 'Ticket 80mm debe seguir limpiando m³ de consumo');
+});
+
+test('53. generarContratoPDF usa tarifas dinámicas (Cláusulas 3, 6 y 8) y campos catastrales del medidor con omisión limpia si están vacíos', () => {
+  const cli: Cliente = {
+    id: 'cli-con-53',
+    nombre_completo: 'Carlos Alberto Rojas',
+    documento: '4.123.456',
+    direccion: 'Fracción San Gabriel, Calle Principal',
+    telefono: '0981555444',
+    email: 'carlos@example.com',
+    fecha_alta: '2026-11-30',
+  };
+  const medCompleto: Medidor = {
+    ...medidorBase,
+    id: 'med-con-53',
+    cliente_id: cli.id,
+    numero_medidor: 530,
+    lote: '14',
+    manzana: '3',
+    cedula_catastral: '27-0155-04',
+  };
+  const tarifasCustom: TarifaConfig = {
+    ...TARIFAS_DEFAULT,
+    id: 'tarifa-con-53',
+    consumo_minimo_m3: 8,
+    monto_minimo_consumo: 42000,
+    precio_m3: 5500,
+    monto_mora_fijo: 7500,
+    monto_reconexion: 95000,
+    erssan_porcentaje: 2,
+    dia_vencimiento_tercera_boleta: 11,
+  };
+
+  const extraerTextoPdf = (raw: string) =>
+    Array.from(raw.matchAll(/\(((?:\\.|[^()\\])*)\)\s*Tj/g))
+      .map((m) => m[1].replace(/\\\(/g, '(').replace(/\\\)/g, ')').replace(/\\\\/g, '\\'))
+      .join(' ')
+      .replace(/\s+/g, ' ');
+
+  const docCompleto = generarContratoPDF({
+    cliente: cli,
+    medidor: medCompleto,
+    tarifas: tarifasCustom,
+  });
+  const textoCompleto = extraerTextoPdf(
+    Buffer.from(docCompleto.output('arraybuffer')).toString('latin1')
+  );
+
+  // Introducción: propietario + cliente + datos catastrales
+  assert.ok(textoCompleto.includes('1.977.724'), 'Debe incluir C.I. del propietario');
+  assert.ok(textoCompleto.includes('Carlos Alberto Rojas'), 'Debe incluir nombre del cliente');
+  assert.ok(textoCompleto.includes('4.123.456'), 'Debe incluir C.I. del cliente');
+  assert.ok(textoCompleto.includes('Lote N') && textoCompleto.includes('14 Manzana 3'), 'Debe incluir Lote N° 14 Manzana 3');
+  assert.ok(textoCompleto.includes('27-0155-04'), 'Debe incluir cuenta corriente catastral');
+  assert.ok(textoCompleto.includes('responsabilidades civiles'), 'Debe incluir cierre de introducción');
+
+  // Cláusula 3 (Tarifas dinámicas)
+  assert.ok(textoCompleto.includes('CERO CONSUMO A 0,99 M'), 'Debe incluir tramo CERO CONSUMO A 0,99 M³');
+  assert.ok(textoCompleto.includes('CONSUMO DE 1 M') && textoCompleto.includes('A 8 M'), 'Debe usar tarifas.consumo_minimo_m3 dinámico');
+  assert.ok(textoCompleto.includes('42.000 Gs.'), 'Debe usar tarifas.monto_minimo_consumo dinámico');
+  assert.ok(textoCompleto.includes('5.500 Gs.'), 'Debe usar tarifas.precio_m3 dinámico');
+
+  // Cláusula 6 (Mora) y Cláusula 8 (Suspensión / Reconexión)
+  assert.ok(textoCompleto.includes('7.500 Gs.'), 'Debe usar tarifas.monto_mora_fijo dinámico');
+  assert.ok(textoCompleto.includes('95.000 Gs.'), 'Debe usar tarifas.monto_reconexion dinámico');
+
+  // Omisión limpia cuando lote, manzana y cedula_catastral están vacíos
+  const medSinCatastro: Medidor = {
+    ...medCompleto,
+    lote: null,
+    manzana: '',
+    cedula_catastral: undefined,
+  };
+  const docSinCatastro = generarContratoPDF({
+    cliente: cli,
+    medidor: medSinCatastro,
+    tarifas: tarifasCustom,
+  });
+  const textoSinCatastro = extraerTextoPdf(
+    Buffer.from(docSinCatastro.output('arraybuffer')).toString('latin1')
+  );
+  assert.ok(!textoSinCatastro.includes('Lote N'), 'Debe omitir Lote cuando está vacío');
+  assert.ok(!textoSinCatastro.includes('Manzana'), 'Debe omitir Manzana cuando está vacía');
+  assert.ok(!textoSinCatastro.includes('cuenta corriente catastral'), 'Debe omitir cédula catastral cuando está vacía');
+  assert.ok(textoSinCatastro.includes('convienen en celebrar el presente contrato'), 'La oración introductoria debe cerrar limpiamente');
+});
+
+test('54. Cliente multimedidor: cada medidor genera contrato PDF independiente con sus propios datos catastrales y medidorId', async () => {
+  db.clearData();
+  const cli = db.agregarCliente({
+    nombre_completo: 'Lucía Fernández',
+    documento: '5.555.444',
+    direccion: 'Fracción San Gabriel',
+    telefono: '0981777888',
+    email: 'lucia@example.com',
+  });
+  const med1 = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 701,
+    fecha_instalacion: '2026-01-10',
+    direccion: 'Calle A, Lote 10',
+    zona: 'SAN GABRIEL',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+    lote: '10',
+    manzana: '2',
+    cedula_catastral: '27-0100-10',
+  });
+  const med2 = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 702,
+    fecha_instalacion: '2026-06-15',
+    direccion: 'Calle B, Lote 25',
+    zona: 'SAN JOSE',
+    latitud: -25.4,
+    longitud: -57.39,
+    estado: 'activo',
+    lote: '25',
+    manzana: '8',
+    cedula_catastral: '27-0200-25',
+  });
+
+  const { obtenerBlobContrato } = await import('./apiPdfService');
+  const extraerTextoPdf = (raw: string) =>
+    Array.from(raw.matchAll(/\(((?:\\.|[^()\\])*)\)\s*Tj/g))
+      .map((m) => m[1].replace(/\\\(/g, '(').replace(/\\\)/g, ')').replace(/\\\\/g, '\\'))
+      .join(' ')
+      .replace(/\s+/g, ' ');
+
+  const blob1 = await obtenerBlobContrato(cli.id, { medidorId: med1.id });
+  const texto1 = extraerTextoPdf(Buffer.from(await blob1.arrayBuffer()).toString('latin1'));
+  assert.ok(texto1.includes('medidor N') && texto1.includes('701'), 'Contrato 1 debe referenciar Medidor 701');
+  assert.ok(texto1.includes('Lote N') && texto1.includes('10 Manzana 2'), 'Contrato 1 debe incluir Lote 10 Manzana 2');
+  assert.ok(texto1.includes('27-0100-10'), 'Contrato 1 debe incluir cédula catastral de medidor 1');
+  assert.ok(!texto1.includes('702') && !texto1.includes('27-0200-25'), 'Contrato 1 no debe mezclar datos de medidor 2');
+
+  const blob2 = await obtenerBlobContrato(cli.id, { medidorId: med2.id });
+  const texto2 = extraerTextoPdf(Buffer.from(await blob2.arrayBuffer()).toString('latin1'));
+  assert.ok(texto2.includes('medidor N') && texto2.includes('702'), 'Contrato 2 debe referenciar Medidor 702');
+  assert.ok(texto2.includes('Lote N') && texto2.includes('25 Manzana 8'), 'Contrato 2 debe incluir Lote 25 Manzana 8');
+  assert.ok(texto2.includes('27-0200-25'), 'Contrato 2 debe incluir cédula catastral de medidor 2');
+  assert.ok(!texto2.includes('701') && !texto2.includes('27-0100-10'), 'Contrato 2 no debe mezclar datos de medidor 1');
+
+  // Edge Function fallback también debe propagar medidorId en query string
+  const requestedUrls: string[] = [];
+  const blobFallback = await obtenerBlobContrato(cli.id, {
+    medidorId: med2.id,
+    localLookup: () => null,
+    supabaseUrl: 'https://demo.supabase.co',
+    supabaseAnonKey: 'anon-key',
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/functions/v1/contrato-pdf')) {
+        return new Response(new Uint8Array(await blob2.arrayBuffer()), {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch,
+  });
+  assert.ok(blobFallback.size > 0);
+  assert.ok(
+    requestedUrls.some((u) => u.includes('/functions/v1/contrato-pdf') && u.includes(`medidorId=${med2.id}`)),
+    'Edge Function debe recibir medidorId en querystring'
+  );
+});
+
 

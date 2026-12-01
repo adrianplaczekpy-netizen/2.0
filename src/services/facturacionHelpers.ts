@@ -525,3 +525,214 @@ export function validarSolicitudFacturaIndividual(params: {
   };
 }
 
+/**
+ * Cuenta cuántas facturas anteriores del mismo medidor están en estado `'vencida'` o `'refinanciada'`
+ * (o `'pendiente'` con `fecha_vencimiento` ya pasada) y tienen un `periodo_facturado`
+ * estrictamente menor al de la factura actual.
+ */
+export function contarBoletasVencidasAnteriores(
+  facturasDelMedidor:
+    | Pick<Factura, 'id' | 'estado' | 'periodo_facturado' | 'fecha_vencimiento'>[]
+    | null
+    | undefined,
+  facturaActual: Pick<Factura, 'id' | 'periodo_facturado'>,
+  fechaReferencia: Date = new Date()
+): number {
+  if (!facturasDelMedidor || facturasDelMedidor.length === 0) return 0;
+  const periodoActual = (facturaActual.periodo_facturado || '').trim();
+  if (!periodoActual) return 0;
+  const hoyIso = fechaReferencia.toISOString().slice(0, 10);
+
+  return facturasDelMedidor.filter((f) => {
+    if (f.id === facturaActual.id) return false;
+    const periodoF = (f.periodo_facturado || '').trim();
+    if (!periodoF || periodoF >= periodoActual) return false;
+    if (f.estado === 'vencida' || f.estado === 'refinanciada') return true;
+    if (f.estado === 'pendiente' && f.fecha_vencimiento) {
+      return String(f.fecha_vencimiento).slice(0, 10) < hoyIso;
+    }
+    return false;
+  }).length;
+}
+
+export interface PlanCuotaConexionInput {
+  montoTotal: number | string;
+  anticipo?: number | string;
+  cantidadCuotas: number | string;
+  periodoInicio: string;
+  tipo?: 'cuota_conexion' | 'perdida_financiada';
+}
+
+export interface PlanCuotaConexionCalculo {
+  valido: boolean;
+  montoTotal: number;
+  anticipo: number;
+  saldoFinanciado: number;
+  cantidadCuotas: number;
+  montoCuota: number;
+  periodoInicio: string;
+  descripcion: string;
+  error?: string;
+}
+
+/**
+ * Devuelve el mes siguiente en formato YYYY-MM para usar como inicio por defecto de un plan.
+ */
+export function obtenerMesSiguienteYYYYMM(baseDate: Date = new Date()): string {
+  const year = baseDate.getFullYear();
+  const month = baseDate.getMonth() + 1; // 1..12
+  if (month === 12) {
+    return `${year + 1}-01`;
+  }
+  return `${year}-${String(month + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Valida y calcula automáticamente el valor de cada cuota del plan de cuota de conexión.
+ */
+export function calcularPlanCuotaConexion(
+  input: PlanCuotaConexionInput
+): PlanCuotaConexionCalculo {
+  const montoTotalRaw = Number(String(input.montoTotal ?? '').trim());
+  const anticipoStr = String(input.anticipo ?? '').trim();
+  const anticipoRaw = anticipoStr === '' ? 0 : Number(anticipoStr);
+  const cuotasRaw = Number(String(input.cantidadCuotas ?? '').trim());
+  const periodoInicio = String(input.periodoInicio ?? '').trim();
+
+  const montoTotal = Number.isFinite(montoTotalRaw) ? Math.round(montoTotalRaw) : 0;
+  const anticipo = Number.isFinite(anticipoRaw) ? Math.round(anticipoRaw) : NaN;
+  const cantidadCuotas = Number.isFinite(cuotasRaw) ? cuotasRaw : 0;
+
+  if (!Number.isFinite(montoTotalRaw) || montoTotal <= 0) {
+    return {
+      valido: false,
+      montoTotal: 0,
+      anticipo: 0,
+      saldoFinanciado: 0,
+      cantidadCuotas: 0,
+      montoCuota: 0,
+      periodoInicio,
+      descripcion: '',
+      error: 'Ingresá un monto total de conexión válido mayor a 0 Gs.',
+    };
+  }
+
+  if (!Number.isFinite(anticipo) || anticipo < 0) {
+    return {
+      valido: false,
+      montoTotal,
+      anticipo: 0,
+      saldoFinanciado: montoTotal,
+      cantidadCuotas: 0,
+      montoCuota: 0,
+      periodoInicio,
+      descripcion: '',
+      error: 'El pago inicial / anticipo no puede ser negativo.',
+    };
+  }
+
+  if (anticipo >= montoTotal) {
+    return {
+      valido: false,
+      montoTotal,
+      anticipo,
+      saldoFinanciado: 0,
+      cantidadCuotas: 0,
+      montoCuota: 0,
+      periodoInicio,
+      descripcion: '',
+      error:
+        'El pago inicial debe ser menor al monto total de conexión para financiar cuotas restantes.',
+    };
+  }
+
+  if (!Number.isInteger(cantidadCuotas) || cantidadCuotas < 1) {
+    return {
+      valido: false,
+      montoTotal,
+      anticipo,
+      saldoFinanciado: montoTotal - anticipo,
+      cantidadCuotas: 0,
+      montoCuota: 0,
+      periodoInicio,
+      descripcion: '',
+      error: 'La cantidad de cuotas restantes debe ser un número entero mayor o igual a 1.',
+    };
+  }
+
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodoInicio)) {
+    return {
+      valido: false,
+      montoTotal,
+      anticipo,
+      saldoFinanciado: montoTotal - anticipo,
+      cantidadCuotas,
+      montoCuota: Math.round((montoTotal - anticipo) / cantidadCuotas),
+      periodoInicio,
+      descripcion: '',
+      error: 'Seleccioná un mes y año de inicio válido (YYYY-MM).',
+    };
+  }
+
+  const saldoFinanciado = montoTotal - anticipo;
+  const montoCuota = Math.round(saldoFinanciado / cantidadCuotas);
+  if (montoCuota <= 0) {
+    return {
+      valido: false,
+      montoTotal,
+      anticipo,
+      saldoFinanciado,
+      cantidadCuotas,
+      montoCuota: 0,
+      periodoInicio,
+      descripcion: '',
+      error: 'El valor calculado de cada cuota debe ser mayor a 0 Gs.',
+    };
+  }
+
+  const etiquetaTipo =
+    input.tipo === 'perdida_financiada' ? 'Pérdida financiada' : 'Cuota de conexión';
+  const descripcion =
+    anticipo > 0
+      ? `${etiquetaTipo} (Total: ${montoTotal.toLocaleString('es-PY')} Gs. • Anticipo: ${anticipo.toLocaleString('es-PY')} Gs. • Financiado: ${saldoFinanciado.toLocaleString('es-PY')} Gs.)`
+      : `Plan de ${etiquetaTipo.toLowerCase()} (${cantidadCuotas} cuota${cantidadCuotas > 1 ? 's' : ''})`;
+
+  return {
+    valido: true,
+    montoTotal,
+    anticipo,
+    saldoFinanciado,
+    cantidadCuotas,
+    montoCuota,
+    periodoInicio,
+    descripcion,
+  };
+}
+
+/**
+ * Extrae el anticipo registrado en un plan de financiamiento (desde su descripción o diferencia de cuotas).
+ */
+export function extraerAnticipoDePlan(plan: {
+  monto_total: number;
+  cantidad_cuotas: number;
+  monto_cuota: number;
+  descripcion?: string | null;
+}): number {
+  const desc = plan.descripcion || '';
+  const match = /Anticipo:\s*([\d.]+)\s*Gs\./i.exec(desc);
+  if (match) {
+    const parsed = parseInt(match[1].replace(/\./g, ''), 10);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed < plan.monto_total) {
+      return parsed;
+    }
+  }
+  const diff = Math.round(plan.monto_total - plan.cantidad_cuotas * plan.monto_cuota);
+  if (diff > plan.cantidad_cuotas && diff < plan.monto_total) {
+    return diff;
+  }
+  return 0;
+}
+
+
+
+

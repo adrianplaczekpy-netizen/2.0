@@ -6,7 +6,7 @@
 import React, { useEffect, useState } from 'react';
 import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
-import { Cliente, EstadoMedidor } from '../types';
+import { Cliente, EstadoMedidor, Medidor } from '../types';
 import { formatGs } from '../services/billingRules';
 import {
   Users,
@@ -57,9 +57,17 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
   const [clienteParaEditar, setClienteParaEditar] = useState<Cliente | null>(null);
   const [clienteParaEliminar, setClienteParaEliminar] = useState<Cliente | null>(null);
 
-  // Estados de generación de contrato PDF
-  const [generatingContratoId, setGeneratingContratoId] = useState<string | null>(null);
+  // Estados de generación de contrato PDF y selector multi-medidor
+  const [generatingContrato, setGeneratingContrato] = useState<{
+    clienteId: string;
+    medidorId?: string;
+  } | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [contratoSelectorModal, setContratoSelectorModal] = useState<{
+    cliente: Pick<Cliente, 'id' | 'documento' | 'nombre_completo'>;
+    medidores: Medidor[];
+  } | null>(null);
+  const [medidorContratoSeleccionadoId, setMedidorContratoSeleccionadoId] = useState<string>('');
 
   // Formulario nuevo / edición cliente
   const [nombre, setNombre] = useState('');
@@ -94,17 +102,63 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
     setToast({ tipo, texto });
   };
 
-  const handleDescargarContrato = async (clienteId: string, clienteDoc?: string) => {
-    setGeneratingContratoId(clienteId);
+  const handleDescargarContrato = async (
+    clienteId: string,
+    clienteDoc?: string,
+    medidorId?: string
+  ) => {
+    setGeneratingContrato({ clienteId, medidorId });
     setPdfError(null);
     try {
-      const filename = `Contrato_Cliente_${clienteDoc || clienteId}.pdf`;
-      await descargarContratoServer(clienteId, filename);
+      const filename = medidorId
+        ? `Contrato_Medidor_${clienteDoc || clienteId}.pdf`
+        : `Contrato_Cliente_${clienteDoc || clienteId}.pdf`;
+      await descargarContratoServer(clienteId, filename, medidorId);
     } catch (err: any) {
       setPdfError(err.message || 'No se pudo generar el PDF. Intentá de nuevo.');
     } finally {
-      setGeneratingContratoId(null);
+      setGeneratingContrato(null);
     }
+  };
+
+  const handleSolicitarContrato = (
+    cliente: Pick<Cliente, 'id' | 'documento' | 'nombre_completo'>
+  ) => {
+    const detalle = db.getClienteDetalle(cliente.id);
+    const medidoresCliente = detalle?.medidores ?? [];
+
+    if (medidoresCliente.length >= 2) {
+      setMedidorContratoSeleccionadoId(medidoresCliente[0].id);
+      setContratoSelectorModal({
+        cliente,
+        medidores: medidoresCliente,
+      });
+      return;
+    }
+
+    const unicoMedidor = medidoresCliente[0];
+    const docBase = unicoMedidor
+      ? `${cliente.documento || cliente.id}_Medidor_${unicoMedidor.numero_medidor}`
+      : cliente.documento;
+    handleDescargarContrato(cliente.id, docBase, unicoMedidor?.id);
+  };
+
+  const handleConfirmarContratoSeleccionado = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!contratoSelectorModal) return;
+
+    const medidorElegido =
+      contratoSelectorModal.medidores.find((m) => m.id === medidorContratoSeleccionadoId) ||
+      contratoSelectorModal.medidores[0];
+    if (!medidorElegido) return;
+
+    const { cliente } = contratoSelectorModal;
+    setContratoSelectorModal(null);
+    await handleDescargarContrato(
+      cliente.id,
+      `${cliente.documento || cliente.id}_Medidor_${medidorElegido.numero_medidor}`,
+      medidorElegido.id
+    );
   };
 
   // Paginación estricta de 50 registros por página según requisitos
@@ -446,20 +500,20 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
                           <span>Ficha</span>
                         </button>
 
-                        {/* Generar contrato PDF rápido */}
+                        {/* Generar contrato PDF (directo si tiene 0-1 medidor, selector si tiene 2+) */}
                         <button
                           type="button"
-                          disabled={generatingContratoId === c.id}
-                          onClick={() => handleDescargarContrato(c.id, c.documento)}
+                          disabled={generatingContrato?.clienteId === c.id}
+                          onClick={() => handleSolicitarContrato(c)}
                           className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold rounded-md text-xs inline-flex items-center gap-1 disabled:opacity-50"
                           title="Generar contrato privado en PDF"
                         >
-                          {generatingContratoId === c.id ? (
+                          {generatingContrato?.clienteId === c.id ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                           ) : (
                             <FileText className="w-3.5 h-3.5" />
                           )}
-                          <span>{generatingContratoId === c.id ? '...' : 'Contrato'}</span>
+                          <span>{generatingContrato?.clienteId === c.id ? '...' : 'Contrato'}</span>
                         </button>
 
                         <button
@@ -514,22 +568,22 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={generatingContratoId === clienteDetalle.cliente?.id}
+                  disabled={generatingContrato?.clienteId === clienteDetalle.cliente?.id}
                   onClick={() => {
                     if (clienteDetalle.cliente) {
-                      handleDescargarContrato(clienteDetalle.cliente.id, clienteDetalle.cliente.documento);
+                      handleSolicitarContrato(clienteDetalle.cliente);
                     }
                   }}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors disabled:opacity-50"
                   title="Generar contrato privado en PDF con condiciones vigentes"
                 >
-                  {generatingContratoId === clienteDetalle.cliente.id ? (
+                  {generatingContrato?.clienteId === clienteDetalle.cliente.id ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-white" />
                   ) : (
                     <FileText className="w-3.5 h-3.5" />
                   )}
                   <span>
-                    {generatingContratoId === clienteDetalle.cliente.id
+                    {generatingContrato?.clienteId === clienteDetalle.cliente.id
                       ? 'Generando...'
                       : 'Generar contrato PDF'}
                   </span>
@@ -620,12 +674,13 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
                       <th className="px-3 py-2.5 text-center">Consumo Mes</th>
                       <th className="px-3 py-2.5 text-center">Alerta</th>
                       <th className="px-3 py-2.5 text-right">Deuda Medidor</th>
+                      <th className="px-3 py-2.5 text-right">Contrato</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100">
                     {clienteDetalle.medidores.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-6 text-center text-stone-500 text-xs">
+                        <td colSpan={8} className="px-4 py-6 text-center text-stone-500 text-xs">
                           Este cliente no tiene medidores asociados actualmente.
                         </td>
                       </tr>
@@ -635,8 +690,19 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
                           <td className="px-3 py-2.5 font-mono font-bold text-stone-900">
                             #{m.numero_medidor}
                           </td>
-                          <td className="px-3 py-2.5 text-stone-700 max-w-xs truncate">
-                            {m.direccion}
+                          <td className="px-3 py-2.5 text-stone-700 max-w-xs">
+                            <span className="block truncate">{m.direccion}</span>
+                            {(m.lote || m.manzana || m.cedula_catastral) && (
+                              <span className="text-[10px] text-stone-500 block">
+                                {[
+                                  m.lote ? `Lote ${m.lote}` : null,
+                                  m.manzana ? `Mz. ${m.manzana}` : null,
+                                  m.cedula_catastral ? `Cta. Cte. ${m.cedula_catastral}` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' • ')}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2.5">
                             <span
@@ -689,6 +755,28 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
                                 {m.boletasImpagasCount} boleta/s
                               </span>
                             )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            <button
+                              type="button"
+                              disabled={generatingContrato?.medidorId === m.id}
+                              onClick={() =>
+                                handleDescargarContrato(
+                                  clienteDetalle.cliente!.id,
+                                  `${clienteDetalle.cliente!.documento}_Medidor_${m.numero_medidor}`,
+                                  m.id
+                                )
+                              }
+                              className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold rounded-md text-[11px] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                              title={`Generar Contrato PDF para Medidor #${m.numero_medidor}`}
+                            >
+                              {generatingContrato?.medidorId === m.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                              ) : (
+                                <FileText className="w-3 h-3" />
+                              )}
+                              <span>{generatingContrato?.medidorId === m.id ? 'Generando...' : 'Contrato PDF'}</span>
+                            </button>
                           </td>
                         </tr>
                       ))
@@ -968,6 +1056,96 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Selector de Medidor para Contrato PDF (Clientes con 2 o más medidores) */}
+      {contratoSelectorModal && (
+        <div className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmarContratoSeleccionado}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-start justify-between border-b border-stone-200 pb-3">
+              <div>
+                <h3 className="font-bold text-stone-900 text-base">
+                  Seleccione el medidor para generar el contrato
+                </h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {contratoSelectorModal.cliente.nombre_completo} • CI: {contratoSelectorModal.cliente.documento}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setContratoSelectorModal(null)}
+                className="p-1 text-stone-400 hover:text-stone-700 rounded-lg hover:bg-stone-100"
+                aria-label="Cerrar selector de medidor"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              {contratoSelectorModal.medidores.map((m) => {
+                const seleccionado = medidorContratoSeleccionadoId === m.id;
+                const etiquetaPrincipal = `Medidor N° ${m.numero_medidor} - Zona: ${
+                  m.zona || 'Sin zona'
+                } - Lote: ${m.lote?.trim() || 'S/D'}`;
+                const detallesCatastrales = [
+                  m.manzana ? `Manzana ${m.manzana}` : null,
+                  m.cedula_catastral ? `Cta. Cte. ${m.cedula_catastral}` : null,
+                  m.direccion ? m.direccion : null,
+                ]
+                  .filter(Boolean)
+                  .join(' • ');
+
+                return (
+                  <label
+                    key={m.id}
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                      seleccionado
+                        ? 'bg-blue-50 border-blue-500 ring-1 ring-blue-500'
+                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="medidorContratoId"
+                      value={m.id}
+                      checked={seleccionado}
+                      onChange={() => setMedidorContratoSeleccionadoId(m.id)}
+                      className="mt-0.5 text-blue-600 focus:ring-blue-500"
+                    />
+                    <div className="text-xs min-w-0">
+                      <span className="font-bold text-stone-900 block">{etiquetaPrincipal}</span>
+                      {detallesCatastrales && (
+                        <span className="text-[11px] text-stone-500 block truncate mt-0.5">
+                          {detallesCatastrales}
+                        </span>
+                      )}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-stone-200">
+              <button
+                type="button"
+                onClick={() => setContratoSelectorModal(null)}
+                className="px-3 py-2 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-lg font-semibold text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs inline-flex items-center gap-1.5 shadow-xs"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Generar Contrato PDF</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

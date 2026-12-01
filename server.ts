@@ -77,11 +77,12 @@ app.get('/api/facturas/:id/pdf', handleFacturaPdf);
 const handleContratoPdf = (req: express.Request, res: express.Response) => {
   try {
     const { id } = req.params;
+    const medidorId = typeof req.query.medidorId === 'string' ? req.query.medidorId : undefined;
     if (!id) {
       return res.status(400).json({ error: 'ID de cliente requerido' });
     }
 
-    const data = db.getClienteContratoParaPdf(id);
+    const data = db.getClienteContratoParaPdf(id, medidorId);
     if (!data) {
       return res.status(404).json({ error: `Cliente o contrato no encontrado para ${id}` });
     }

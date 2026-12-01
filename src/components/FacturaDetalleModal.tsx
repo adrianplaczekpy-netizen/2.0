@@ -9,6 +9,7 @@ import { formatGs } from '../services/billingRules';
 import { descargarBoletaServer, imprimirBoletaServer } from '../services/apiPdfService';
 import {
   descargarPdfDocumento,
+  generarBoletaTermica80mm,
   generarComprobantePagoPDF,
   pdfDocToValidBlob,
 } from '../services/pdfService';
@@ -386,6 +387,60 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
       }
     } catch (err: any) {
       setLocalError(err?.message || 'No se pudo imprimir la boleta.');
+    } finally {
+      setGeneratingPdf(false);
+    }
+  };
+
+  const handleImprimirTicket80mm = () => {
+    setGeneratingPdf(true);
+    setLocalError(null);
+    try {
+      const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
+      const boletasVencidasAnteriores = facturasMedidor.filter(
+        (f) =>
+          (f.estado === 'vencida' || f.estado === 'refinanciada') &&
+          f.periodo_facturado < factura.periodo_facturado
+      ).length;
+
+      const doc = generarBoletaTermica80mm({
+        factura,
+        cliente,
+        medidor,
+        detalles: factura.detalles,
+        facturasMedidor,
+        boletasVencidasAnteriores,
+      });
+      const filename = `Ticket_80mm_${factura.periodo_facturado}_Med_${medidor.numero_medidor}.pdf`;
+      descargarPdfDocumento(doc, filename);
+
+      const blob = pdfDocToValidBlob(doc);
+      const blobUrl = window.URL.createObjectURL(blob);
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.src = blobUrl;
+      document.body.appendChild(iframe);
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          // La descarga directa del ticket 80mm ya se ejecutó como respaldo
+        }
+        setTimeout(() => {
+          if (iframe.parentNode) {
+            iframe.parentNode.removeChild(iframe);
+          }
+          window.URL.revokeObjectURL(blobUrl);
+        }, 60000);
+      };
+    } catch (err: any) {
+      setLocalError(err?.message || 'No se pudo generar el ticket de 80mm.');
     } finally {
       setGeneratingPdf(false);
     }
@@ -1019,6 +1074,16 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
           </div>
 
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={generatingPdf}
+              onClick={handleImprimirTicket80mm}
+              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {generatingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Receipt className="w-4 h-4" />}
+              <span>Imprimir Ticket 80mm</span>
+            </button>
+
             <button
               type="button"
               disabled={generatingPdf}

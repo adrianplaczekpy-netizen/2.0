@@ -989,11 +989,11 @@ test('26. Planes de Financiamiento: Cuota de conexión y Pérdida financiada se 
 
   assert.ok(detalleConexion, 'Debe incluir concepto cuota_conexion');
   assert.equal(detalleConexion?.monto, 50000);
-  assert.match(detalleConexion?.descripcion || '', /Cuota de conexión \(cuota 1 de 3\)/);
+  assert.match(detalleConexion?.descripcion || '', /Cuota de conexión \(1 de 3\)/);
 
   assert.ok(detallePerdida, 'Debe incluir concepto perdida_financiada');
   assert.equal(detallePerdida?.monto, 80000);
-  assert.match(detallePerdida?.descripcion || '', /Pérdida financiada \(cuota 1 de 2\)/);
+  assert.match(detallePerdida?.descripcion || '', /Pérdida financiada \(1 de 2\)/);
 
   // Las cuotas NO avanzan al emitir la factura (se avanzan al pagar)
   assert.equal(planConexion.cuotas_pagadas, 0);

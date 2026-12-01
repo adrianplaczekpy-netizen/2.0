@@ -19,6 +19,7 @@ import { formatGs } from './billingRules';
 import {
   EMPRESA_LEGAL,
   calcularIva10Incluido,
+  contarBoletasVencidasAnteriores,
   resolverDatosTimbrado,
   resolverNumeroComprobantePago,
   resolverNumeroFacturaParaMostrar,
@@ -34,7 +35,7 @@ function dibujarWhatsAppYTelefono(
   x: number,
   y: number,
   options?: {
-    align?: 'left' | 'right';
+    align?: 'left' | 'right' | 'center';
     fontSize?: number;
     telefono?: string;
   }
@@ -49,7 +50,13 @@ function dibujarWhatsAppYTelefono(
 
   const r = 1.9;
   const gap = 1.4;
-  const iconCx = align === 'right' ? x - textW - gap - r : x + r;
+  const totalW = r * 2 + gap + textW;
+  const iconCx =
+    align === 'right'
+      ? x - textW - gap - r
+      : align === 'center'
+        ? x - totalW / 2 + r
+        : x + r;
   const iconCy = y - fontSize * 0.11;
 
   // Burbuja circular verde WhatsApp (#25D366) + cola inferior izquierda
@@ -96,8 +103,19 @@ function dibujarWhatsAppYTelefono(
 /**
  * Limpia la descripción de un concepto eliminando paréntesis y su contenido
  * (ej. "Consumo de agua (12 m³)" -> "CONSUMO DE AGUA") y normaliza a MAYÚSCULAS.
+ * Excepción: para `cuota_conexion` y `perdida_financiada` conserva el número de cuota entre paréntesis.
  */
-export function limpiarDescripcionConceptoPDF(texto: string): string {
+export function limpiarDescripcionConceptoPDF(
+  texto: string,
+  concepto?: string
+): string {
+  if (concepto === 'cuota_conexion' || concepto === 'perdida_financiada') {
+    return (texto || '')
+      .replace(/\(\s*cuota\s+(\d+\s+de\s+\d+)\s*\)/gi, '($1)')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toUpperCase();
+  }
   return (texto || '')
     .replace(/\s*\([^)]*\)/g, '')
     .replace(/\s{2,}/g, ' ')
@@ -478,11 +496,11 @@ export function generarBoletaPDF(params: {
 
     const detalleErssan = detalles.find((d) => d.concepto === 'erssan' && d.monto > 0);
 
-    // Imprimir cada concepto uno por línea (limpiando paréntesis con regex)
+    // Imprimir cada concepto uno por línea (limpiando paréntesis salvo cuota_conexion / perdida_financiada)
     doc.setFontSize(8.5);
     for (const item of conceptosSinErssan) {
       doc.setFont('helvetica', 'normal');
-      doc.text(limpiarDescripcionConceptoPDF(item.descripcion), margin + 3, y);
+      doc.text(limpiarDescripcionConceptoPDF(item.descripcion, item.concepto), margin + 3, y);
       doc.setFont('helvetica', 'bold');
       doc.text(formatGs(item.monto), pageWidth - margin - 3, y, { align: 'right' });
       y += 5;
@@ -563,24 +581,37 @@ export function generarBoletaPDF(params: {
 }
 
 /**
- * Genera el documento PDF de CONTRATO privado (por cliente)
- * Estructura estricta según pliego:
- * - A4, blanco y negro. Una página si es posible (dos como máximo).
- * - Sin logos grandes ni marcas de agua decorativas.
- * - Encabezado: Nombre de la aguatería, RUC, "CONTRATO DE PRESTACIÓN DE SERVICIO DE AGUA POTABLE", Fecha de emisión.
- * - Partes: Prestador (nombre, RUC, dirección) y Usuario (nombre_completo, documento, dirección, teléfono, email).
- * - Objeto: Prestación del servicio de agua potable en el medidor [numero_medidor] ubicado en [dirección del terreno], con las condiciones establecidas.
- * - Condiciones: Consumo mínimo, precio m³, mora fija por boleta vencida, vencimiento boletas (fin de mes / día 11 3ra boleta),
- *                causales de corte (3 boletas impagas), reconexión, ERSSAN 2%. Tomados de tarifas vigentes.
+ * Parámetros de entrada para generar el Contrato Privado en PDF.
+ */
+export interface GenerarContratoPDFParams {
+  cliente: Cliente;
+  contrato?: Contrato;
+  medidor?: Medidor | null;
+  medidores?: Medidor[];
+  tarifa?: TarifaConfig;
+  tarifas?: TarifaConfig;
+}
+
+/**
+ * Genera el documento PDF de CONTRATO privado (por cliente / medidor)
+ * - Encabezado: Logo, RUC, Timbrado vigente, "CONTRATO DE PRESTACIÓN DE SERVICIO DE AGUA POTABLE", Fecha de emisión.
+ * - Introducción: Datos del propietario, cliente y datos catastrales del medidor (lote, manzana, cédula catastral).
+ * - Cláusulas 1 a 8: Tarifas dinámicas (consumo mínimo, excedente, ERSSAN), vencimientos, mora fija, corte y reconexión.
  * - Firmas: Línea para firma del prestador, línea para firma del usuario, lugar y fecha.
  */
-export function generarContratoPDF(params: {
-  cliente: Cliente;
-  contrato: Contrato;
-  medidores?: Medidor[];
-  tarifa: TarifaConfig;
-}): jsPDF {
-  const { cliente, contrato, medidores = [], tarifa } = params;
+export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
+  const { cliente, medidores = [] } = params;
+  const contrato: Contrato = params.contrato ?? {
+    id: `con-${cliente.id}`,
+    cliente_id: cliente.id,
+    fecha_inicio: cliente.fecha_alta || new Date().toISOString().split('T')[0],
+    fecha_fin: null,
+    condiciones: 'Suministro de agua potable conforme a normativas de ERSSAN.',
+    estado: 'vigente',
+  };
+  const tarifas: TarifaConfig = (params.tarifas ?? params.tarifa)!;
+  const medidorPrincipal: Medidor | undefined = params.medidor ?? medidores[0];
+
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -588,16 +619,24 @@ export function generarContratoPDF(params: {
   });
 
   const pageWidth = 210;
+  const pageHeight = 297;
   const margin = 20;
   const contentWidth = pageWidth - margin * 2;
   let y = 14;
+
+  const asegurarEspacio = (altoNecesario: number) => {
+    if (y + altoNecesario > pageHeight - 16) {
+      doc.addPage();
+      y = 18;
+    }
+  };
 
   // Encabezado con Logo + datos legales
   const logoW = 42;
   const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
   doc.addImage(LOGO_PNG_DATA_URL, 'PNG', margin, y, logoW, logoH);
 
-  const datosTimbradoContrato = resolverDatosTimbrado(tarifa);
+  const datosTimbradoContrato = resolverDatosTimbrado(tarifas);
   const xLeg = margin + logoW + 4;
   doc.setTextColor(0, 0, 0);
   doc.setFont('helvetica', 'bold');
@@ -630,75 +669,99 @@ export function generarContratoPDF(params: {
 
   y += 8;
 
-  // 1. PARTES
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.text('1. PARTES INTERVINIENTES', margin, y);
-  y += 4.5;
+  // Introducción con datos del titular y datos catastrales del medidor
+  const nombreCliente = (cliente.nombre_completo || '--').trim();
+  const documentoCliente = (cliente.documento || '--').trim();
+  const direccionCliente = (cliente.direccion || medidorPrincipal?.direccion || '--').trim();
+  const lote = (medidorPrincipal?.lote || '').trim();
+  const manzana = (medidorPrincipal?.manzana || '').trim();
+  const cedulaCatastral = (medidorPrincipal?.cedula_catastral || '').trim();
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const textoPrestador =
-    `PRESTADOR: ${EMPRESA_LEGAL.nombre} (${EMPRESA_LEGAL.titular}), con RUC ${EMPRESA_LEGAL.ruc}, ubicado en ${EMPRESA_LEGAL.ubicacion}, República del Paraguay.`;
-  const linesPrestador = doc.splitTextToSize(textoPrestador, contentWidth);
-  doc.text(linesPrestador, margin, y);
-  y += linesPrestador.length * 4.2 + 2;
-
-  const textoUsuario = `USUARIO: ${cliente.nombre_completo}, con Documento de Identidad N° ${cliente.documento}, con domicilio real en ${cliente.direccion}, Teléfono: ${cliente.telefono}, Correo Electrónico: ${cliente.email}.`;
-  const linesUsuario = doc.splitTextToSize(textoUsuario, contentWidth);
-  doc.text(linesUsuario, margin, y);
-  y += linesUsuario.length * 4.2 + 4;
-
-  // 2. OBJETO
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.text('2. OBJETO DEL CONTRATO', margin, y);
-  y += 4.5;
-
-  const medidorPrincipal = medidores[0];
-  const numMedidorTexto = medidorPrincipal ? `N° ${medidorPrincipal.numero_medidor}` : 'a ser asignado';
-  const direccionTerreno = medidorPrincipal ? medidorPrincipal.direccion : cliente.direccion;
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const textoObjeto = `Constituye objeto del presente contrato la prestación continua del servicio de agua potable en el medidor ${numMedidorTexto} ubicado en ${direccionTerreno}, bajo las condiciones y tarifas reglamentarias aprobadas por el Ente Regulador de Servicios Sanitarios (ERSSAN).`;
-  const linesObjeto = doc.splitTextToSize(textoObjeto, contentWidth);
-  doc.text(linesObjeto, margin, y);
-  y += linesObjeto.length * 4.2 + 4;
-
-  // 3. CONDICIONES DEL SERVICIO (Valores tomados de tarifas vigentes)
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.text('3. CONDICIONES Y PLIEGO TARIFARIO VIGENTE', margin, y);
-  y += 4.5;
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-
-  const clausulas = [
-    `• Consumo mínimo: ${formatGs(tarifa.monto_minimo_consumo)} para consumos hasta ${tarifa.consumo_minimo_m3} m³ mensuales.`,
-    `• Precio por m³ excedente: ${formatGs(tarifa.precio_m3)} por cada metro cúbico por encima del mínimo.`,
-    `• Mora por boleta vencida: ${formatGs(tarifa.monto_mora_fijo)} (monto fijo por medidor por cada boleta vencida impaga; no se calcula en porcentaje).`,
-    `• Vencimiento de boletas: Último día del mes (1ra y 2da boleta); día ${tarifa.dia_vencimiento_tercera_boleta} del mes (3ra boleta).`,
-    `• Causales de corte: 3 boletas impagas no regularizadas tras el día ${tarifa.dia_vencimiento_tercera_boleta}. Durante la suspensión física la mora permanece congelada.`,
-    `• Reconexión: Tasa reglamentaria de ${formatGs(tarifa.monto_reconexion)} más regularización de deuda acumulada.`,
-    `• Canon regulatorio ERSSAN: ${tarifa.erssan_porcentaje}% sobre la suma de los conceptos facturados.`,
-    `• Obligaciones del Usuario: Custodiar el medidor instalado y no manipular ni alterar las conexiones de la red distribuidora.`,
-  ];
-
-  for (const c of clausulas) {
-    const linesC = doc.splitTextToSize(c, contentWidth);
-    doc.text(linesC, margin, y);
-    y += linesC.length * 4.2;
+  let segmentoLoteManzana = '';
+  if (lote && manzana) {
+    segmentoLoteManzana = `, en el Lote N° ${lote} Manzana ${manzana}`;
+  } else if (lote) {
+    segmentoLoteManzana = `, en el Lote N° ${lote}`;
+  } else if (manzana) {
+    segmentoLoteManzana = `, en la Manzana ${manzana}`;
   }
 
-  y += 18;
+  const segmentoCatastral = cedulaCatastral
+    ? ` con cuenta corriente catastral N° ${cedulaCatastral}`
+    : '';
+
+  const textoIntroduccion =
+    `El señor Leo Placzek e Hija con C.I. N° 1.977.724, en carácter de propietarios y administradores de la empresa abastecedora de agua potable, Pozo Artesiano San Gabriel, Mboi'y - Itauguá, y por la otra parte el usuario señor(a) ${nombreCliente} con C.I. N° ${documentoCliente}, domiciliado en ${direccionCliente}${segmentoLoteManzana}${segmentoCatastral}, convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.`;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const linesIntro = doc.splitTextToSize(textoIntroduccion, contentWidth);
+  doc.text(linesIntro, margin, y);
+  y += linesIntro.length * 4.2 + 4.5;
+
+  const numMedidorTexto = medidorPrincipal ? `N° ${medidorPrincipal.numero_medidor}` : 'a ser asignado';
+  const direccionTerreno = medidorPrincipal?.direccion?.trim() || direccionCliente;
+
+  const escribirClausula = (titulo: string, parrafos: string[]) => {
+    asegurarEspacio(12);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.8);
+    doc.text(titulo, margin, y);
+    y += 4.2;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.3);
+    for (const p of parrafos) {
+      const linesP = doc.splitTextToSize(p, contentWidth);
+      asegurarEspacio(linesP.length * 4 + 2);
+      doc.text(linesP, margin, y);
+      y += linesP.length * 4 + 1;
+    }
+    y += 2;
+  };
+
+  escribirClausula('CLÁUSULA 1. OBJETO DEL CONTRATO', [
+    `Constituye objeto del presente contrato la prestación continua del servicio de agua potable en el medidor ${numMedidorTexto} ubicado en ${direccionTerreno}, bajo las condiciones y normas reglamentarias aprobadas por el Ente Regulador de Servicios Sanitarios (ERSSAN).`,
+  ]);
+
+  escribirClausula('CLÁUSULA 2. CUSTODIA DEL MEDIDOR', [
+    `El usuario se obliga a custodiar y resguardar el medidor instalado en su propiedad, absteniéndose de manipular, alterar o realizar derivaciones clandestinas en la red distribuidora.`,
+  ]);
+
+  escribirClausula('CLÁUSULA 3. TARIFAS', [
+    `• CERO CONSUMO A 0,99 M³: ${formatGs(tarifas.monto_minimo_consumo)} mensuales (tarifa básica mínima).`,
+    `• CONSUMO DE 1 M³ A ${tarifas.consumo_minimo_m3} M³: ${formatGs(tarifas.monto_minimo_consumo)} mensuales (consumo mínimo).`,
+    `• M³ EXCEDENTES (a partir de ${tarifas.consumo_minimo_m3 + 1} m³): ${formatGs(tarifas.precio_m3)} por cada metro cúbico adicional.`,
+    `• Canon regulatorio ERSSAN: ${tarifas.erssan_porcentaje}% sobre la suma de los conceptos facturados.`,
+  ]);
+
+  escribirClausula('CLÁUSULA 4. LECTURA Y FACTURACIÓN', [
+    `La lectura del consumo se efectuará mensualmente y se emitirá la boleta correspondiente detallando lectura anterior, lectura actual, consumo en m³ y los conceptos aplicables.`,
+  ]);
+
+  escribirClausula('CLÁUSULA 5. VENCIMIENTO DE PAGO', [
+    `Las boletas normales (1ra y 2da boleta) vencen el último día del mes; al acumularse una 3ra boleta impaga, el vencimiento operará el día ${tarifas.dia_vencimiento_tercera_boleta} del mes.`,
+  ]);
+
+  escribirClausula('CLÁUSULA 6. MORA', [
+    `El atraso en el pago de cada boleta vencida generará un recargo fijo por atraso de ${formatGs(tarifas.monto_mora_fijo)} por medidor (no se calcula en porcentaje).`,
+  ]);
+
+  escribirClausula('CLÁUSULA 7. RESPONSABILIDAD POR PÉRDIDAS INTERNAS', [
+    `Las instalaciones internas posteriores al medidor son de exclusiva responsabilidad del usuario, quien asumirá el importe correspondiente al volumen registrado por pérdidas o fugas dentro de su predio.`,
+  ]);
+
+  escribirClausula('CLÁUSULA 8. SUSPENSIÓN Y RECONEXIÓN', [
+    `La acumulación de 3 boletas impagas no regularizadas tras el día ${tarifas.dia_vencimiento_tercera_boleta} faculta al prestador a proceder a la suspensión física (corte) del servicio, permaneciendo la mora congelada durante el corte. Para la reconexión del servicio el usuario deberá regularizar su deuda acumulada y abonar el costo de reconexión de ${formatGs(tarifas.monto_reconexion)}.`,
+  ]);
 
   // FIRMAS
+  asegurarEspacio(42);
+  y += 6;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.text(`Lugar y Fecha: Mboi'y, Itauguá, Paraguay — ${fechaEmision}`, margin, y);
-  y += 24;
+  y += 20;
 
   // Líneas de firma
   const anchoFirma = 65;
@@ -719,11 +782,11 @@ export function generarContratoPDF(params: {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.text('POZO ARTESIANO SAN GABRIEL', xFirma1 + anchoFirma / 2, y, { align: 'center' });
-  doc.text(cliente.nombre_completo, xFirma2 + anchoFirma / 2, y, { align: 'center' });
+  doc.text(nombreCliente, xFirma2 + anchoFirma / 2, y, { align: 'center' });
 
   y += 3.5;
   doc.text(`RUC: ${EMPRESA_LEGAL.ruc} • Firma Autorizada`, xFirma1 + anchoFirma / 2, y, { align: 'center' });
-  doc.text(`Doc: ${cliente.documento}`, xFirma2 + anchoFirma / 2, y, { align: 'center' });
+  doc.text(`Doc: ${documentoCliente}`, xFirma2 + anchoFirma / 2, y, { align: 'center' });
 
   return doc;
 }
@@ -1065,7 +1128,7 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
 
     const conceptosFilas: Array<{ descripcion: string; monto: number; esInformativoIva?: boolean }> =
       detallesFuente.map((d) => ({
-        descripcion: limpiarDescripcionConceptoPDF(d.descripcion || ''),
+        descripcion: limpiarDescripcionConceptoPDF(d.descripcion || '', d.concepto),
         monto: d.monto,
       }));
 
@@ -1203,3 +1266,356 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
 
   return doc;
 }
+
+/**
+ * Renderiza o mide el contenido de la Boleta de Facturación en formato ticket térmico de 80 mm.
+ * Retorna la posición vertical final (`y`) para dimensionar dinámicamente el rollo en una sola página.
+ */
+function renderizarContenidoBoletaTermica80mm(
+  doc: jsPDF,
+  params: {
+    factura: Factura;
+    cliente: Cliente;
+    medidor: Medidor;
+    detalles?: DetalleFactura[];
+    facturasMedidor?: Factura[];
+    boletasVencidasAnteriores?: number;
+  },
+  soloMedir: boolean
+): number {
+  const { factura, cliente, medidor } = params;
+  const pageWidth = 80;
+  const margin = 5;
+  const contentWidth = pageWidth - margin * 2; // 70 mm útiles
+  const xRight = pageWidth - margin; // 75 mm
+  let y = 6;
+
+  const dibujarSeparador = (grosor = 0.25) => {
+    if (!soloMedir) {
+      doc.setDrawColor(60, 60, 60);
+      doc.setLineWidth(grosor);
+      doc.line(margin, y, xRight, y);
+    }
+  };
+
+  // 1. Logo centrado en la parte superior (~46 mm de ancho)
+  const logoW = 46;
+  const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
+  if (!soloMedir) {
+    doc.addImage(LOGO_PNG_DATA_URL, 'PNG', (pageWidth - logoW) / 2, y, logoW, logoH);
+  }
+  y += logoH + 3.5;
+
+  dibujarSeparador(0.3);
+  y += 4;
+
+  // Helper para líneas de etiqueta + valor con ajuste de texto dentro de 70 mm
+  const escribirCampo = (etiqueta: string, valor: string, opts?: { boldValor?: boolean; fontSize?: number }) => {
+    const fontSize = opts?.fontSize ?? 8.5;
+    const lineHeight = 3.9;
+    doc.setFont('helvetica', opts?.boldValor ? 'bold' : 'normal');
+    doc.setFontSize(fontSize);
+    const lines = doc.splitTextToSize(`${etiqueta} ${valor}`, contentWidth);
+    if (!soloMedir) {
+      doc.setTextColor(20, 20, 20);
+      doc.text(lines, margin, y);
+    }
+    y += lines.length * lineHeight;
+  };
+
+  // 2. Datos del Cliente (Nombre, Documento y Dirección)
+  escribirCampo('Cliente:', (cliente.nombre_completo || '--').trim(), { boldValor: true, fontSize: 9 });
+  escribirCampo('Documento:', (cliente.documento || '--').trim(), { fontSize: 8.5 });
+  const dirCliente = (cliente.direccion || medidor.direccion || '--').trim();
+  escribirCampo('Dirección:', dirCliente, { fontSize: 8.5 });
+
+  y += 1.5;
+
+  // 3. Datos del Medidor (N° Medidor y Zona)
+  escribirCampo('N° Medidor:', String(medidor.numero_medidor || '--'), { boldValor: true, fontSize: 8.5 });
+  escribirCampo('Zona:', (medidor.zona || '--').trim(), { fontSize: 8.5 });
+
+  y += 1.5;
+  dibujarSeparador(0.25);
+  y += 4;
+
+  // 4. Fechas (Emisión y Vencimiento en dos líneas)
+  escribirCampo('Emisión:', factura.fecha_emision || '--', { fontSize: 8.5 });
+  escribirCampo('Vencimiento:', factura.fecha_vencimiento || '--', { fontSize: 8.5 });
+
+  y += 1;
+
+  // 5. Período: "PERÍODO DE CONSUMO: [mes]" en negrita
+  const periodoConsumo = (factura.periodo_consumo || factura.periodo_facturado || '--').trim();
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  const periodoLines = doc.splitTextToSize(`PERÍODO DE CONSUMO: ${periodoConsumo}`, contentWidth);
+  if (!soloMedir) {
+    doc.setTextColor(15, 15, 15);
+    doc.text(periodoLines, margin, y);
+  }
+  y += periodoLines.length * 4.2 + 1;
+
+  dibujarSeparador(0.25);
+  y += 4;
+
+  // 6. Lecturas
+  escribirCampo('Lectura Anterior:', `${factura.lectura_anterior ?? '--'} m³`, { fontSize: 8.5 });
+  escribirCampo('Lectura Actual:', `${factura.lectura_actual ?? '--'} m³`, { fontSize: 8.5 });
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  if (!soloMedir) {
+    doc.setTextColor(15, 15, 15);
+    doc.text(`Consumo: ${factura.consumo_m3 ?? 0} m³`, margin, y);
+  }
+  y += 4.8;
+
+  dibujarSeparador(0.3);
+  y += 4;
+
+  // 7. Tabla de Conceptos (sin IVA 10%)
+  if (!soloMedir) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(15, 15, 15);
+    doc.text('CONCEPTO', margin, y);
+    doc.text('MONTO', xRight, y, { align: 'right' });
+  }
+  y += 2;
+  dibujarSeparador(0.3);
+  y += 4;
+
+  const ordenConceptos: Record<string, number> = {
+    consumo_agua: 1,
+    deuda_anterior: 2,
+    mora: 3,
+    otros_trabajos: 4,
+    cuota_conexion: 5,
+    perdida_financiada: 6,
+    reconexion: 7,
+    erssan: 8,
+  };
+
+  const detallesFuente = (
+    params.detalles && params.detalles.length > 0
+      ? params.detalles
+      : factura.detalles && factura.detalles.length > 0
+        ? factura.detalles
+        : [
+            {
+              id: '1',
+              factura_id: factura.id,
+              concepto: 'consumo_agua' as const,
+              descripcion: `Consumo de agua potable (${factura.consumo_m3 ?? 0} m³)`,
+              monto: Math.round(factura.total * 0.98),
+            },
+            {
+              id: '2',
+              factura_id: factura.id,
+              concepto: 'erssan' as const,
+              descripcion: 'Aporte Ley ERSSAN (2%)',
+              monto: Math.round(factura.total * 0.02),
+            },
+          ]
+  )
+    .filter((d) => d.monto > 0)
+    .sort((a, b) => (ordenConceptos[a.concepto] || 99) - (ordenConceptos[b.concepto] || 99));
+
+  const conceptosFilas = detallesFuente.map((d) => ({
+    concepto: d.concepto,
+    descripcion: limpiarDescripcionConceptoPDF(d.descripcion || '', d.concepto),
+    monto: d.monto,
+  }));
+
+  const debeDibujarLineasEntreFilas = conceptosFilas.length >= 3;
+  const conceptoMaxWidth = contentWidth - 25;
+
+  for (let idx = 0; idx < conceptosFilas.length; idx++) {
+    const item = conceptosFilas[idx];
+    const esConceptoCuota =
+      item.concepto === 'cuota_conexion' || item.concepto === 'perdida_financiada';
+
+    let tituloCuota = item.descripcion;
+    let detalleCuota = '';
+    if (esConceptoCuota) {
+      const matchConParen = item.descripcion.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+      if (matchConParen) {
+        tituloCuota = matchConParen[1].trim();
+        detalleCuota = matchConParen[2].replace(/^CUOTA\s+/i, '').trim();
+      } else {
+        const matchSinParen = item.descripcion.match(/^(.*?)\s+(\d+\s+DE\s+\d+)\s*$/i);
+        if (matchSinParen) {
+          tituloCuota = matchSinParen[1].trim();
+          detalleCuota = matchSinParen[2].trim();
+        }
+      }
+    }
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+
+    let baselineUltimaLinea = y;
+
+    if (esConceptoCuota && detalleCuota) {
+      const yInicioFila = y;
+      if (!soloMedir) {
+        doc.setTextColor(20, 20, 20);
+        doc.text(tituloCuota, margin, y);
+      }
+      y += 4;
+      if (!soloMedir) {
+        doc.setTextColor(20, 20, 20);
+        doc.text(detalleCuota, margin, y);
+        doc.setFont('helvetica', 'bold');
+        doc.text(formatGs(item.monto), xRight, yInicioFila + 2, { align: 'right' });
+      }
+      baselineUltimaLinea = y;
+    } else {
+      const descLines = doc.splitTextToSize(item.descripcion, conceptoMaxWidth);
+
+      if (!soloMedir) {
+        doc.setTextColor(20, 20, 20);
+        doc.text(descLines, margin, y);
+        doc.setFont('helvetica', 'bold');
+        doc.text(formatGs(item.monto), xRight, y, { align: 'right' });
+      }
+
+      const extraLinesH = Math.max(0, descLines.length - 1) * 3.8;
+      baselineUltimaLinea = y + extraLinesH;
+    }
+
+    if (debeDibujarLineasEntreFilas && idx < conceptosFilas.length - 1) {
+      const lineY = baselineUltimaLinea + 2.4;
+      if (!soloMedir) {
+        doc.setDrawColor(90, 90, 90);
+        doc.setLineWidth(0.18);
+        doc.line(margin, lineY, xRight, lineY);
+      }
+      y = lineY + 4.6;
+    } else {
+      y = baselineUltimaLinea + 4.8;
+    }
+  }
+
+  y -= 1.2;
+  dibujarSeparador(0.45);
+  y += 6;
+
+  // TOTAL A PAGAR bien grande y en negrita
+  if (!soloMedir) {
+    doc.setTextColor(10, 10, 10);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.text('TOTAL A PAGAR', margin, y);
+    doc.setFontSize(13);
+    doc.text(formatGs(factura.total), xRight, y, { align: 'right' });
+  }
+  y += 4.8;
+
+  // Bloque de avisos (SOLO en ticket térmico 80 mm) según boletas vencidas anteriores del medidor
+  const vencidasAnteriores =
+    typeof params.boletasVencidasAnteriores === 'number'
+      ? params.boletasVencidasAnteriores
+      : contarBoletasVencidasAnteriores(params.facturasMedidor, factura);
+
+  let textoAviso: string | null = null;
+  if (vencidasAnteriores === 1) {
+    textoAviso = 'ÚLTIMO AVISO';
+  } else if (vencidasAnteriores >= 2) {
+    const fechaDesconexion = factura.periodo_facturado
+      ? `${factura.periodo_facturado.trim()}-11`
+      : factura.fecha_vencimiento || '--';
+    textoAviso = `DESCONEXIÓN: ${fechaDesconexion}`;
+  }
+
+  if (textoAviso) {
+    y += 1.5;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    const avisoLines = doc.splitTextToSize(textoAviso.toUpperCase(), contentWidth - 4);
+    const boxH = avisoLines.length * 4.2 + 4.2;
+    if (!soloMedir) {
+      doc.setDrawColor(153, 27, 27);
+      doc.setLineWidth(0.45);
+      doc.rect(margin, y, contentWidth, boxH);
+      doc.setTextColor(153, 27, 27);
+      doc.text(avisoLines, pageWidth / 2, y + 5, { align: 'center' });
+    }
+    y += boxH + 3.5;
+  }
+
+  dibujarSeparador(0.3);
+  y += 5;
+
+  // 8. Pie de página Institucional
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.6);
+  const tituloInstLines = doc.splitTextToSize(
+    'Pozo Artesiano San Gabriel (de LEO PLACZEK e HIJA)',
+    contentWidth
+  );
+  if (!soloMedir) {
+    doc.setTextColor(15, 15, 15);
+    doc.text(tituloInstLines, pageWidth / 2, y, { align: 'center' });
+  }
+  y += tituloInstLines.length * 3.5;
+
+  if (!soloMedir) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(40, 40, 40);
+    doc.text("Fracción San Gabriel • Mboi'y - Itauguá", pageWidth / 2, y, { align: 'center' });
+  }
+  y += 4;
+
+  if (!soloMedir) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(40, 40, 40);
+    doc.text('Dudas y consultas:', pageWidth / 2, y, { align: 'center' });
+  }
+  y += 4.5;
+
+  if (!soloMedir) {
+    dibujarWhatsAppYTelefono(doc, pageWidth / 2, y, {
+      align: 'center',
+      fontSize: 8.5,
+      telefono: EMPRESA_LEGAL.whatsapp,
+    });
+  }
+  y += 6;
+
+  return y;
+}
+
+/**
+ * Genera la Boleta de Facturación en formato de ticket para impresora térmica de 80 mm.
+ * Diseño vertical en cascada con alto dinámico en una sola página continua,
+ * sin datos fiscales (RUC, Timbrado, Vigencias, Factura N°, IVA 10%, SIN VALOR FISCAL).
+ */
+export function generarBoletaTermica80mm(params: {
+  factura: Factura;
+  cliente: Cliente;
+  medidor: Medidor;
+  detalles?: DetalleFactura[];
+  facturasMedidor?: Factura[];
+  boletasVencidasAnteriores?: number;
+}): jsPDF {
+  const measureDoc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: [80, 300],
+  });
+  const requiredHeight = renderizarContenidoBoletaTermica80mm(measureDoc, params, true);
+  const dynamicHeight = Math.max(100, Math.ceil(requiredHeight));
+
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: [80, dynamicHeight],
+  });
+  renderizarContenidoBoletaTermica80mm(doc, params, false);
+
+  return doc;
+}
+

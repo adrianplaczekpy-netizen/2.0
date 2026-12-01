@@ -140,23 +140,38 @@ export async function obtenerBlobContrato(
     localLookup?: typeof db.getClienteContratoParaPdf;
     supabaseUrl?: string;
     supabaseAnonKey?: string;
+    medidorId?: string;
   }
 ): Promise<Blob> {
-  const localLookup = options?.localLookup ?? ((id: string) => db.getClienteContratoParaPdf(id));
+  const localLookup =
+    options?.localLookup ??
+    ((id: string, mId?: string) => db.getClienteContratoParaPdf(id, mId));
   const fetchFn = options?.fetchImpl ?? fetch;
   const sbUrl = options?.supabaseUrl ?? SUPABASE_URL;
   const sbAnon = options?.supabaseAnonKey ?? SUPABASE_ANON_KEY;
 
   // 1. Generación binaria directa si los datos están en memoria
-  const cliData = localLookup(clienteId);
+  const cliData = localLookup(clienteId, options?.medidorId);
   if (cliData) {
-    const doc = generarContratoPDF(cliData);
+    const tarifasVigentes = (cliData as any).tarifas ?? cliData.tarifa ?? db.getTarifasVigentes();
+    const medidorSeleccionado =
+      (cliData as any).medidor ??
+      (options?.medidorId
+        ? cliData.medidores.find((m) => m.id === options.medidorId)
+        : cliData.medidores[0]);
+    const doc = generarContratoPDF({
+      ...cliData,
+      medidor: medidorSeleccionado,
+      tarifas: tarifasVigentes,
+      tarifa: tarifasVigentes,
+    });
     return pdfDocToValidBlob(doc);
   }
 
   // 2. Endpoint Express local con validación estricta %PDF-
   try {
-    const res = await fetchFn(`/clientes/${encodeURIComponent(clienteId)}/contrato/pdf`);
+    const query = options?.medidorId ? `?medidorId=${encodeURIComponent(options.medidorId)}` : '';
+    const res = await fetchFn(`/clientes/${encodeURIComponent(clienteId)}/contrato/pdf${query}`);
     const validBlob = await extraerBlobPdfDeResponse(res);
     if (validBlob) {
       return validBlob;
@@ -168,7 +183,10 @@ export async function obtenerBlobContrato(
   // 3. Supabase Edge Function con validación estricta %PDF-
   if (sbUrl) {
     try {
-      const edgeUrl = `${sbUrl}/functions/v1/contrato-pdf?id=${encodeURIComponent(clienteId)}`;
+      const edgeQuery = options?.medidorId
+        ? `&medidorId=${encodeURIComponent(options.medidorId)}`
+        : '';
+      const edgeUrl = `${sbUrl}/functions/v1/contrato-pdf?id=${encodeURIComponent(clienteId)}${edgeQuery}`;
       const res = await fetchFn(edgeUrl, {
         headers: sbAnon ? { Authorization: `Bearer ${sbAnon}` } : {},
       });
@@ -233,8 +251,9 @@ export async function imprimirBoletaServer(facturaId: string): Promise<void> {
  */
 export async function descargarContratoServer(
   clienteId: string,
-  nombreArchivo?: string
+  nombreArchivo?: string,
+  medidorId?: string
 ): Promise<void> {
-  const blob = await obtenerBlobContrato(clienteId);
+  const blob = await obtenerBlobContrato(clienteId, medidorId ? { medidorId } : undefined);
   dispararDescargaBlobPdf(blob, nombreArchivo || `Contrato_Cliente_${clienteId}.pdf`);
 }

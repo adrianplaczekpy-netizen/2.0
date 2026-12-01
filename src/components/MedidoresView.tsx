@@ -6,8 +6,13 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
-import { EstadoMedidor, Medidor } from '../types';
+import { EstadoMedidor, Medidor, PlanFinanciamiento } from '../types';
 import { formatGs, validarNumeroMedidor } from '../services/billingRules';
+import {
+  obtenerMesSiguienteYYYYMM,
+  calcularPlanCuotaConexion,
+  extraerAnticipoDePlan,
+} from '../services/facturacionHelpers';
 import {
   ZONAS_AGUATERIA_SECTOR,
   ZONA_AGUATERIA_DEFAULT,
@@ -34,8 +39,10 @@ import {
   User,
   RotateCcw,
   Loader2,
+  FileText,
 } from 'lucide-react';
 import { ModalRegistrarReconexion } from './ModalRegistrarReconexion';
+import { descargarContratoServer } from '../services/apiPdfService';
 
 interface MedidoresViewProps {
   onGoToLectura?: (medidorNum: number) => void;
@@ -70,6 +77,16 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
   const [nuevaLat, setNuevaLat] = useState('-25.3400');
   const [nuevaLng, setNuevaLng] = useState('-57.5100');
   const [nuevaFechaInst, setNuevaFechaInst] = useState(new Date().toISOString().split('T')[0]);
+  const [nuevoLote, setNuevoLote] = useState('');
+  const [nuevaManzana, setNuevaManzana] = useState('');
+  const [nuevaCedulaCatastral, setNuevaCedulaCatastral] = useState('');
+  const [generarPlanConexion, setGenerarPlanConexion] = useState(false);
+  const [montoTotalConexion, setMontoTotalConexion] = useState('');
+  const [anticipoConexion, setAnticipoConexion] = useState('');
+  const [cantidadCuotasConexion, setCantidadCuotasConexion] = useState('6');
+  const [periodoInicioConexion, setPeriodoInicioConexion] = useState(() =>
+    obtenerMesSiguienteYYYYMM()
+  );
 
   // Formulario editar medidor
   const [editDireccion, setEditDireccion] = useState('');
@@ -77,6 +94,10 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
   const [editLat, setEditLat] = useState('');
   const [editLng, setEditLng] = useState('');
   const [editEstado, setEditEstado] = useState<EstadoMedidor>('activo');
+  const [editLote, setEditLote] = useState('');
+  const [editManzana, setEditManzana] = useState('');
+  const [editCedulaCatastral, setEditCedulaCatastral] = useState('');
+  const [generandoContratoDetalle, setGenerandoContratoDetalle] = useState(false);
 
   const [errorModal, setErrorModal] = useState<string | null>(null);
   const [errorEliminarModal, setErrorEliminarModal] = useState<string | null>(null);
@@ -89,6 +110,20 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
   const [confirmandoRetiroDetalle, setConfirmandoRetiroDetalle] = useState(false);
   const [procesandoRetiroDetalle, setProcesandoRetiroDetalle] = useState(false);
   const [medidorReconexionId, setMedidorReconexionId] = useState<string | null>(null);
+
+  // Editar / Anular plan de financiamiento desde Detalle
+  const [planParaEditar, setPlanParaEditar] = useState<PlanFinanciamiento | null>(null);
+  const [editPlanMontoTotal, setEditPlanMontoTotal] = useState('');
+  const [editPlanAnticipo, setEditPlanAnticipo] = useState('');
+  const [editPlanCuotas, setEditPlanCuotas] = useState('');
+  const [editPlanPeriodoInicio, setEditPlanPeriodoInicio] = useState('');
+  const [errorEditPlan, setErrorEditPlan] = useState<string | null>(null);
+  const [guardandoPlan, setGuardandoPlan] = useState(false);
+
+  const [planParaAnular, setPlanParaAnular] = useState<PlanFinanciamiento | null>(null);
+  const [motivoAnulacionPlan, setMotivoAnulacionPlan] = useState('');
+  const [errorAnularPlan, setErrorAnularPlan] = useState<string | null>(null);
+  const [anulandoPlan, setAnulandoPlan] = useState(false);
 
   useEffect(() => {
     const unsubscribe = db.subscribe(() => {
@@ -145,11 +180,115 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
     setNuevaLat('-25.3400');
     setNuevaLng('-57.5100');
     setNuevaFechaInst(new Date().toISOString().split('T')[0]);
+    setNuevoLote('');
+    setNuevaManzana('');
+    setNuevaCedulaCatastral('');
+    setGenerarPlanConexion(false);
+    setMontoTotalConexion('');
+    setAnticipoConexion('');
+    setCantidadCuotasConexion('6');
+    setPeriodoInicioConexion(obtenerMesSiguienteYYYYMM());
     if (clientesList.length > 0) {
       setNuevoClienteId(clienteFiltroId !== 'todos' ? clienteFiltroId : clientesList[0].id);
     }
     setErrorModal(null);
     setShowAddModal(true);
+  };
+
+  const calculoPlanConexion = generarPlanConexion
+    ? calcularPlanCuotaConexion({
+        montoTotal: montoTotalConexion,
+        anticipo: anticipoConexion,
+        cantidadCuotas: cantidadCuotasConexion,
+        periodoInicio: periodoInicioConexion,
+      })
+    : null;
+
+  const calculoEditPlan = planParaEditar
+    ? calcularPlanCuotaConexion({
+        montoTotal: editPlanMontoTotal,
+        anticipo: editPlanAnticipo,
+        cantidadCuotas: editPlanCuotas,
+        periodoInicio: editPlanPeriodoInicio,
+        tipo: planParaEditar.tipo,
+      })
+    : null;
+
+  const handleAbrirEditarPlan = (plan: PlanFinanciamiento) => {
+    setPlanParaEditar(plan);
+    setEditPlanMontoTotal(String(plan.monto_total));
+    const anticipoDetectado = extraerAnticipoDePlan(plan);
+    setEditPlanAnticipo(anticipoDetectado > 0 ? String(anticipoDetectado) : '');
+    setEditPlanCuotas(String(plan.cantidad_cuotas));
+    setEditPlanPeriodoInicio(plan.periodo_inicio);
+    setErrorEditPlan(null);
+  };
+
+  const handleGuardarEdicionPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planParaEditar || guardandoPlan) return;
+    setErrorEditPlan(null);
+
+    if (!calculoEditPlan || !calculoEditPlan.valido) {
+      setErrorEditPlan(
+        calculoEditPlan?.error || 'Revisá los datos del plan de financiamiento.'
+      );
+      return;
+    }
+
+    setGuardandoPlan(true);
+    try {
+      const actualizado = await db.actualizarPlanFinanciamientoAsync(planParaEditar.id, {
+        montoTotal: editPlanMontoTotal,
+        anticipo: editPlanAnticipo,
+        cantidadCuotas: editPlanCuotas,
+        periodoInicio: editPlanPeriodoInicio,
+        tipo: planParaEditar.tipo,
+      });
+
+      if (isSupabaseConfigured) {
+        await db.loadFromSupabase({ force: true });
+      }
+
+      const okMsg = `Plan actualizado: ${actualizado.cantidad_cuotas} cuotas de ${formatGs(actualizado.monto_cuota)}.`;
+      setMensajeExito(okMsg);
+      mostrarToast('success', okMsg);
+      setPlanParaEditar(null);
+    } catch (err: any) {
+      setErrorEditPlan(err?.message || 'Error al actualizar el plan.');
+    } finally {
+      setGuardandoPlan(false);
+    }
+  };
+
+  const handleAbrirAnularPlan = (plan: PlanFinanciamiento) => {
+    setPlanParaAnular(plan);
+    setMotivoAnulacionPlan('');
+    setErrorAnularPlan(null);
+  };
+
+  const handleConfirmarAnularPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planParaAnular || anulandoPlan) return;
+    setErrorAnularPlan(null);
+
+    setAnulandoPlan(true);
+    try {
+      await db.anularPlanFinanciamientoAsync(planParaAnular.id, motivoAnulacionPlan);
+
+      if (isSupabaseConfigured) {
+        await db.loadFromSupabase({ force: true });
+      }
+
+      const okMsg = 'Plan de financiamiento anulado correctamente. No se incluirá en próximas boletas.';
+      setMensajeExito(okMsg);
+      mostrarToast('success', okMsg);
+      setPlanParaAnular(null);
+    } catch (err: any) {
+      setErrorAnularPlan(err?.message || 'Error al anular el plan.');
+    } finally {
+      setAnulandoPlan(false);
+    }
   };
 
   const handleAbrirEditar = (m: Medidor) => {
@@ -159,6 +298,9 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
     setEditLat(String(m.latitud));
     setEditLng(String(m.longitud));
     setEditEstado(m.estado);
+    setEditLote(m.lote || '');
+    setEditManzana(m.manzana || '');
+    setEditCedulaCatastral(m.cedula_catastral || '');
     setErrorModal(null);
   };
 
@@ -194,24 +336,49 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
       return;
     }
 
+    if (generarPlanConexion && (!calculoPlanConexion || !calculoPlanConexion.valido)) {
+      setErrorModal(
+        calculoPlanConexion?.error || 'Revisá los datos del plan de cuota de conexión.'
+      );
+      return;
+    }
+
     setGuardando(true);
     try {
-      await db.agregarMedidorAsync({
-        cliente_id: nuevoClienteId,
-        numero_medidor: validacion.numero,
-        fecha_instalacion: nuevaFechaInst || new Date().toISOString().split('T')[0],
-        direccion: nuevaDireccion.trim(),
-        zona: nuevaZona,
-        latitud: parseFloat(nuevaLat) || -25.34,
-        longitud: parseFloat(nuevaLng) || -57.51,
-        estado: 'activo',
-      });
+      await db.agregarMedidorAsync(
+        {
+          cliente_id: nuevoClienteId,
+          numero_medidor: validacion.numero,
+          fecha_instalacion: nuevaFechaInst || new Date().toISOString().split('T')[0],
+          direccion: nuevaDireccion.trim(),
+          zona: nuevaZona,
+          latitud: parseFloat(nuevaLat) || -25.34,
+          longitud: parseFloat(nuevaLng) || -57.51,
+          estado: 'activo',
+          lote: nuevoLote.trim() || null,
+          manzana: nuevaManzana.trim() || null,
+          cedula_catastral: nuevaCedulaCatastral.trim() || null,
+        },
+        generarPlanConexion
+          ? {
+              planCuotaConexion: {
+                montoTotal: montoTotalConexion,
+                anticipo: anticipoConexion,
+                cantidadCuotas: cantidadCuotasConexion,
+                periodoInicio: periodoInicioConexion,
+              },
+            }
+          : undefined
+      );
 
       if (isSupabaseConfigured) {
         await db.loadFromSupabase({ force: true });
       }
 
-      const okMsg = `Medidor N° ${validacion.numero} asignado y registrado correctamente.`;
+      const okMsg =
+        generarPlanConexion && calculoPlanConexion?.valido
+          ? `Medidor N° ${validacion.numero} asignado con plan de ${calculoPlanConexion.cantidadCuotas} cuotas de ${formatGs(calculoPlanConexion.montoCuota)}.`
+          : `Medidor N° ${validacion.numero} asignado y registrado correctamente.`;
       setMensajeExito(okMsg);
       mostrarToast('success', okMsg);
       setShowAddModal(false);
@@ -240,6 +407,9 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
         latitud: parseFloat(editLat) || medidorParaEditar.latitud,
         longitud: parseFloat(editLng) || medidorParaEditar.longitud,
         estado: editEstado,
+        lote: editLote.trim() || null,
+        manzana: editManzana.trim() || null,
+        cedula_catastral: editCedulaCatastral.trim() || null,
       });
 
       if (isSupabaseConfigured) {
@@ -619,7 +789,7 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
           <form
             noValidate
             onSubmit={handleCrearMedidor}
-            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4"
+            className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 shadow-xl space-y-4"
           >
             <div className="flex items-center justify-between border-b border-stone-200 pb-3">
               <div>
@@ -690,6 +860,48 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="nuevo-lote" className="font-bold text-stone-700 block mb-1">
+                    Lote
+                  </label>
+                  <input
+                    id="nuevo-lote"
+                    type="text"
+                    value={nuevoLote}
+                    onChange={(e) => setNuevoLote(e.target.value)}
+                    placeholder="Ej: 14"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="nueva-manzana" className="font-bold text-stone-700 block mb-1">
+                    Manzana
+                  </label>
+                  <input
+                    id="nueva-manzana"
+                    type="text"
+                    value={nuevaManzana}
+                    onChange={(e) => setNuevaManzana(e.target.value)}
+                    placeholder="Ej: 3"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="nueva-cedula-catastral" className="font-bold text-stone-700 block mb-1">
+                    Cédula Catastral
+                  </label>
+                  <input
+                    id="nueva-cedula-catastral"
+                    type="text"
+                    value={nuevaCedulaCatastral}
+                    onChange={(e) => setNuevaCedulaCatastral(e.target.value)}
+                    placeholder="Ej: 27-0155-04"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+              </div>
+
               <div className="grid grid-cols-3 gap-2">
                 <div>
                   <label className="font-bold text-stone-700 block mb-1">Zona</label>
@@ -733,6 +945,135 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                   onChange={(e) => setNuevaFechaInst(e.target.value)}
                   className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
                 />
+              </div>
+
+              {/* Cuota de Conexión / Financiamiento */}
+              <div className="pt-2 border-t border-stone-200 space-y-3">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-stone-500 block">
+                  Cuota de Conexión / Financiamiento
+                </span>
+                <label className="flex items-center gap-2.5 cursor-pointer select-none p-2.5 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg">
+                  <input
+                    type="checkbox"
+                    checked={generarPlanConexion}
+                    onChange={(e) => setGenerarPlanConexion(e.target.checked)}
+                    className="w-4 h-4 rounded border-stone-300 text-stone-900 focus:ring-stone-900"
+                  />
+                  <span className="font-bold text-stone-800 text-xs">
+                    Generar plan de cuota de conexión
+                  </span>
+                </label>
+
+                {generarPlanConexion && (
+                  <div className="p-3.5 bg-stone-50 border border-stone-200 rounded-xl space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="monto-total-conexion"
+                          className="font-bold text-stone-700 block mb-1"
+                        >
+                          Monto Total de Conexión (Gs.) *
+                        </label>
+                        <input
+                          id="monto-total-conexion"
+                          type="number"
+                          min="1"
+                          step="1000"
+                          value={montoTotalConexion}
+                          onChange={(e) => setMontoTotalConexion(e.target.value)}
+                          placeholder="Ej: 200000"
+                          className="w-full p-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="anticipo-conexion"
+                          className="font-bold text-stone-700 block mb-1"
+                        >
+                          Pago Inicial / Anticipo (opcional)
+                        </label>
+                        <input
+                          id="anticipo-conexion"
+                          type="number"
+                          min="0"
+                          step="1000"
+                          value={anticipoConexion}
+                          onChange={(e) => setAnticipoConexion(e.target.value)}
+                          placeholder="Ej: 50000"
+                          className="w-full p-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="cuotas-conexion"
+                          className="font-bold text-stone-700 block mb-1"
+                        >
+                          Cantidad de Cuotas Restantes *
+                        </label>
+                        <input
+                          id="cuotas-conexion"
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={cantidadCuotasConexion}
+                          onChange={(e) => setCantidadCuotasConexion(e.target.value)}
+                          placeholder="Ej: 6"
+                          className="w-full p-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="inicio-plan-conexion"
+                          className="font-bold text-stone-700 block mb-1"
+                        >
+                          Fecha de Inicio (1ra cuota) *
+                        </label>
+                        <input
+                          id="inicio-plan-conexion"
+                          type="month"
+                          value={periodoInicioConexion}
+                          onChange={(e) => setPeriodoInicioConexion(e.target.value)}
+                          className="w-full p-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      className={`p-2.5 rounded-lg border text-xs ${
+                        calculoPlanConexion?.valido
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      {calculoPlanConexion?.valido ? (
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center justify-between font-bold">
+                            <span>Valor de cada cuota:</span>
+                            <span className="text-sm font-black text-emerald-800">
+                              {formatGs(calculoPlanConexion.montoCuota)}
+                            </span>
+                          </div>
+                          {calculoPlanConexion.anticipo > 0 && (
+                            <div className="flex items-center justify-between text-[11px] text-emerald-800">
+                              <span>Saldo a financiar ({calculoPlanConexion.cantidadCuotas} cuotas):</span>
+                              <span className="font-semibold">
+                                {formatGs(calculoPlanConexion.saldoFinanciado)}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="font-medium">
+                          {calculoPlanConexion?.error ||
+                            'Completá los montos para calcular el valor de cada cuota.'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -800,6 +1141,48 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                   onChange={(e) => setEditDireccion(e.target.value)}
                   className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="edit-lote" className="font-bold text-stone-700 block mb-1">
+                    Lote
+                  </label>
+                  <input
+                    id="edit-lote"
+                    type="text"
+                    value={editLote}
+                    onChange={(e) => setEditLote(e.target.value)}
+                    placeholder="Ej: 14"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-manzana" className="font-bold text-stone-700 block mb-1">
+                    Manzana
+                  </label>
+                  <input
+                    id="edit-manzana"
+                    type="text"
+                    value={editManzana}
+                    onChange={(e) => setEditManzana(e.target.value)}
+                    placeholder="Ej: 3"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-cedula-catastral" className="font-bold text-stone-700 block mb-1">
+                    Cédula Catastral
+                  </label>
+                  <input
+                    id="edit-cedula-catastral"
+                    type="text"
+                    value={editCedulaCatastral}
+                    onChange={(e) => setEditCedulaCatastral(e.target.value)}
+                    placeholder="Ej: 27-0155-04"
+                    className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -1044,7 +1427,7 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
             )}
 
             {/* Ficha técnica */}
-            <div className="grid grid-cols-2 gap-3 text-xs bg-stone-50 p-3.5 rounded-xl border border-stone-200">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-stone-50 p-3.5 rounded-xl border border-stone-200">
               <div>
                 <span className="text-stone-500 block">Dirección Terreno:</span>
                 <span className="font-semibold text-stone-800">{medidorDetalle.medidor.direccion}</span>
@@ -1054,18 +1437,140 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                 <span className="font-semibold text-stone-800">{medidorDetalle.medidor.zona}</span>
               </div>
               <div>
-                <span className="text-stone-500 block">Coordenadas GPS:</span>
-                <span className="font-mono text-stone-700">
-                  {medidorDetalle.medidor.latitud}, {medidorDetalle.medidor.longitud}
-                </span>
-              </div>
-              <div>
                 <span className="text-stone-500 block">Fecha Instalación:</span>
                 <span className="font-semibold text-stone-800">
                   {medidorDetalle.medidor.fecha_instalacion}
                 </span>
               </div>
+              <div>
+                <span className="text-stone-500 block">Lote:</span>
+                <span className="font-semibold text-stone-800">
+                  {medidorDetalle.medidor.lote || '--'}
+                </span>
+              </div>
+              <div>
+                <span className="text-stone-500 block">Manzana:</span>
+                <span className="font-semibold text-stone-800">
+                  {medidorDetalle.medidor.manzana || '--'}
+                </span>
+              </div>
+              <div>
+                <span className="text-stone-500 block">Cta. Cte. / Cédula Catastral:</span>
+                <span className="font-semibold text-stone-800">
+                  {medidorDetalle.medidor.cedula_catastral || '--'}
+                </span>
+              </div>
+              <div className="col-span-2 sm:col-span-3">
+                <span className="text-stone-500 block">Coordenadas GPS:</span>
+                <span className="font-mono text-stone-700">
+                  {medidorDetalle.medidor.latitud}, {medidorDetalle.medidor.longitud}
+                </span>
+              </div>
             </div>
+
+            {/* Plan de Financiamiento / Cuota de Conexión */}
+            {medidorDetalle.planesFinanciamiento &&
+              medidorDetalle.planesFinanciamiento.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="font-bold text-stone-900 text-sm">
+                    Planes de Financiamiento y Cuota de Conexión
+                  </h3>
+                  <div className="space-y-2">
+                    {medidorDetalle.planesFinanciamiento.map((plan) => (
+                      <div
+                        key={plan.id}
+                        className="p-3.5 rounded-xl border border-blue-200 bg-blue-50/70 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-stone-900 text-sm">
+                            {plan.tipo === 'cuota_conexion'
+                              ? `Cuota de Conexión: ${formatGs(plan.monto_total)}`
+                              : `Pérdida Financiada: ${formatGs(plan.monto_total)}`}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-sm font-bold uppercase text-[10px] ${
+                              plan.estado === 'activo'
+                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                : plan.estado === 'completado'
+                                ? 'bg-blue-100 text-blue-800 border border-blue-300'
+                                : 'bg-stone-200 text-stone-700 border border-stone-300'
+                            }`}
+                          >
+                            Estado:{' '}
+                            {plan.estado === 'activo'
+                              ? 'Activo'
+                              : plan.estado === 'completado'
+                              ? 'Completado'
+                              : 'Anulado'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-stone-700">
+                          <div>
+                            <span className="text-stone-500 block">Cuotas pagadas:</span>
+                            <span className="font-bold text-stone-900">
+                              {plan.cuotas_pagadas} de {plan.cantidad_cuotas}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-stone-500 block">Valor de cada cuota:</span>
+                            <span className="font-bold text-stone-900">
+                              {formatGs(plan.monto_cuota)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-stone-500 block">Inicio de cobro:</span>
+                            <span className="font-semibold text-stone-800">
+                              {plan.periodo_inicio}
+                            </span>
+                          </div>
+                        </div>
+
+                        {plan.descripcion && (
+                          <p className="text-[11px] text-stone-600 pt-1 border-t border-blue-200/70">
+                            {plan.descripcion}
+                          </p>
+                        )}
+
+                        {plan.estado === 'anulado' && plan.motivo_anulacion && (
+                          <p className="text-[11px] text-red-700 font-medium">
+                            Motivo de anulación: {plan.motivo_anulacion}
+                          </p>
+                        )}
+
+                        {plan.estado === 'activo' && (
+                          <div className="pt-2 border-t border-blue-200/80 flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={plan.cuotas_pagadas > 0}
+                              onClick={() => handleAbrirEditarPlan(plan)}
+                              title={
+                                plan.cuotas_pagadas > 0
+                                  ? 'No se puede editar un plan que ya tiene cuotas pagadas'
+                                  : 'Editar monto, cuotas o inicio del plan'
+                              }
+                              className="px-2.5 py-1.5 bg-white hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed text-blue-900 border border-blue-300 rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit2 className="w-3 h-3" />
+                              <span>
+                                {plan.cuotas_pagadas > 0 ? 'Editar Plan (con pagos)' : 'Editar Plan'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAbrirAnularPlan(plan)}
+                              className="px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-300 rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Anular Plan</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
             {/* Lecturas Históricas */}
             <div className="space-y-2">
@@ -1148,7 +1653,39 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
               </div>
             </div>
 
-            <div className="pt-3 border-t border-stone-200 flex justify-end">
+            <div className="pt-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+              {medidorDetalle.cliente ? (
+                <button
+                  type="button"
+                  disabled={generandoContratoDetalle}
+                  onClick={async () => {
+                    if (!medidorDetalle.cliente || !medidorDetalle.medidor) return;
+                    setGenerandoContratoDetalle(true);
+                    try {
+                      const docCli = medidorDetalle.cliente.documento || medidorDetalle.cliente.id;
+                      await descargarContratoServer(
+                        medidorDetalle.cliente.id,
+                        `Contrato_Medidor_${medidorDetalle.medidor.numero_medidor}_${docCli}.pdf`,
+                        medidorDetalle.medidor.id
+                      );
+                    } catch (err: any) {
+                      mostrarToast('error', err?.message || 'No se pudo generar el Contrato PDF.');
+                    } finally {
+                      setGenerandoContratoDetalle(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {generandoContratoDetalle ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5" />
+                  )}
+                  <span>{generandoContratoDetalle ? 'Generando...' : 'Generar Contrato PDF'}</span>
+                </button>
+              ) : (
+                <span />
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedMedidorId(null)}
@@ -1171,6 +1708,239 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
             );
           }}
         />
+      )}
+
+      {/* Modal Editar Plan de Financiamiento */}
+      {planParaEditar && (
+        <div className="fixed inset-0 bg-black/55 z-[60] flex items-center justify-center p-4">
+          <form
+            noValidate
+            onSubmit={handleGuardarEdicionPlan}
+            className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 pb-3">
+              <div>
+                <span className="text-xs uppercase font-bold text-stone-500">
+                  Financiamiento
+                </span>
+                <h3 className="font-bold text-stone-900 text-base">
+                  Editar Plan de Cuota de Conexión
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={guardandoPlan}
+                onClick={() => setPlanParaEditar(null)}
+                className="text-stone-400 hover:text-stone-700 disabled:opacity-40"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {errorEditPlan && (
+              <div className="p-3 bg-red-50 border border-red-300 rounded-xl text-red-900 text-xs font-semibold flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{errorEditPlan}</span>
+              </div>
+            )}
+
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label
+                    htmlFor="edit-plan-monto-total"
+                    className="font-bold text-stone-700 block mb-1"
+                  >
+                    Monto Total (Gs.) *
+                  </label>
+                  <input
+                    id="edit-plan-monto-total"
+                    type="number"
+                    min="1"
+                    step="1000"
+                    value={editPlanMontoTotal}
+                    onChange={(e) => setEditPlanMontoTotal(e.target.value)}
+                    className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="edit-plan-anticipo"
+                    className="font-bold text-stone-700 block mb-1"
+                  >
+                    Pago Inicial / Anticipo (opcional)
+                  </label>
+                  <input
+                    id="edit-plan-anticipo"
+                    type="number"
+                    min="0"
+                    step="1000"
+                    value={editPlanAnticipo}
+                    onChange={(e) => setEditPlanAnticipo(e.target.value)}
+                    placeholder="0"
+                    className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label
+                    htmlFor="edit-plan-cuotas"
+                    className="font-bold text-stone-700 block mb-1"
+                  >
+                    Cantidad de Cuotas *
+                  </label>
+                  <input
+                    id="edit-plan-cuotas"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={editPlanCuotas}
+                    onChange={(e) => setEditPlanCuotas(e.target.value)}
+                    className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="edit-plan-inicio"
+                    className="font-bold text-stone-700 block mb-1"
+                  >
+                    Período de Inicio *
+                  </label>
+                  <input
+                    id="edit-plan-inicio"
+                    type="month"
+                    value={editPlanPeriodoInicio}
+                    onChange={(e) => setEditPlanPeriodoInicio(e.target.value)}
+                    className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-900"
+                  />
+                </div>
+              </div>
+
+              <div
+                className={`p-3 rounded-lg border text-xs ${
+                  calculoEditPlan?.valido
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                {calculoEditPlan?.valido ? (
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Nuevo valor de cada cuota:</span>
+                      <span className="text-sm font-black text-emerald-800">
+                        {formatGs(calculoEditPlan.montoCuota)}
+                      </span>
+                    </div>
+                    {calculoEditPlan.anticipo > 0 && (
+                      <div className="flex items-center justify-between text-[11px] text-emerald-800">
+                        <span>Saldo a financiar ({calculoEditPlan.cantidadCuotas} cuotas):</span>
+                        <span className="font-semibold">
+                          {formatGs(calculoEditPlan.saldoFinanciado)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <span className="font-medium">
+                    {calculoEditPlan?.error || 'Completá los montos para recalcular la cuota.'}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-stone-200 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={guardandoPlan}
+                onClick={() => setPlanParaEditar(null)}
+                className="px-3 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 text-stone-800 rounded-lg font-semibold text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={guardandoPlan}
+                className="px-4 py-2 bg-stone-900 hover:bg-stone-800 disabled:opacity-40 text-white rounded-lg font-bold text-xs inline-flex items-center gap-1.5"
+              >
+                {guardandoPlan && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{guardandoPlan ? 'Guardando...' : 'Guardar Cambios'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Confirmar Anular Plan */}
+      {planParaAnular && (
+        <div className="fixed inset-0 bg-black/55 z-[60] flex items-center justify-center p-4">
+          <form
+            noValidate
+            onSubmit={handleConfirmarAnularPlan}
+            className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center gap-2.5 text-red-600">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-bold text-stone-900 text-base">Anular Plan de Financiamiento</h3>
+            </div>
+
+            <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl text-xs space-y-1 text-stone-700">
+              <p className="font-bold text-stone-900">
+                Monto Total: {formatGs(planParaAnular.monto_total)}
+              </p>
+              <p>
+                Cuotas pagadas: <b>{planParaAnular.cuotas_pagadas} de {planParaAnular.cantidad_cuotas}</b> ({formatGs(planParaAnular.monto_cuota)} c/u)
+              </p>
+              <p className="text-stone-500">
+                Al anular este plan, dejará de cobrarse en las próximas facturas mensuales.
+              </p>
+            </div>
+
+            <div className="text-xs">
+              <label
+                htmlFor="motivo-anulacion-plan"
+                className="font-bold text-stone-700 block mb-1"
+              >
+                Motivo de anulación (opcional)
+              </label>
+              <input
+                id="motivo-anulacion-plan"
+                type="text"
+                value={motivoAnulacionPlan}
+                onChange={(e) => setMotivoAnulacionPlan(e.target.value)}
+                placeholder="Ej: Error de carga inicial / Cambio de acuerdo"
+                className="w-full p-2.5 bg-stone-50 border border-stone-300 rounded-lg text-xs"
+              />
+            </div>
+
+            {errorAnularPlan && (
+              <div className="p-3 bg-red-50 border border-red-300 rounded-xl text-red-900 text-xs font-semibold flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{errorAnularPlan}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-stone-200">
+              <button
+                type="button"
+                disabled={anulandoPlan}
+                onClick={() => setPlanParaAnular(null)}
+                className="px-3 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 text-stone-800 rounded-lg font-semibold text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={anulandoPlan}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white rounded-lg font-bold text-xs inline-flex items-center gap-1.5"
+              >
+                {anulandoPlan && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{anulandoPlan ? 'Anulando...' : 'Confirmar Anulación'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

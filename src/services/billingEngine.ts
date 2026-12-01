@@ -418,7 +418,7 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
       id: generarUUID(),
       factura_id: facturaId,
       concepto: 'cuota_conexion',
-      descripcion: `Cuota de conexión (cuota ${cuotaX} de ${totalY})`,
+      descripcion: `Cuota de conexión (${cuotaX} de ${totalY})`,
       monto: montoCuotaConexion,
     });
   }
@@ -448,7 +448,7 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
       id: generarUUID(),
       factura_id: facturaId,
       concepto: 'perdida_financiada',
-      descripcion: `Pérdida financiada (cuota ${cuotaX} de ${totalY})`,
+      descripcion: `Pérdida financiada (${cuotaX} de ${totalY})`,
       monto: montoPerdidaFinanciada,
     });
   }

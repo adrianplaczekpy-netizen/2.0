@@ -797,7 +797,7 @@ export function calcularFacturaMedidor(params: {
       id: nuevoDetalleId(),
       factura_id: facturaId,
       concepto: 'cuota_conexion',
-      descripcion: (params as any).cuotaConexionDescripcion || `Cuota de conexión (cuota ${cuotaX} de ${totalY})`,
+      descripcion: (params as any).cuotaConexionDescripcion || `Cuota de conexión (${cuotaX} de ${totalY})`,
       monto: cuotaConexion,
     });
   }
@@ -810,7 +810,7 @@ export function calcularFacturaMedidor(params: {
       id: nuevoDetalleId(),
       factura_id: facturaId,
       concepto: 'perdida_financiada',
-      descripcion: (params as any).perdidaFinanciadaDescripcion || `Pérdida financiada (cuota ${cuotaX} de ${totalY})`,
+      descripcion: (params as any).perdidaFinanciadaDescripcion || `Pérdida financiada (${cuotaX} de ${totalY})`,
       monto: perdidaFinanciada,
     });
   }

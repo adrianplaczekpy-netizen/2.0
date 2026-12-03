@@ -25,6 +25,10 @@ import {
   resolverNumeroFacturaParaMostrar,
 } from './facturacionHelpers';
 import { LOGO_PNG_DATA_URL, LOGO_ASPECT_RATIO } from '../assets/logoData';
+import {
+  LOGO_CONTRATO_PNG_DATA_URL,
+  LOGO_CONTRATO_ASPECT_RATIO,
+} from '../assets/contratoLogoData';
 
 /**
  * Dibuja un ícono vectorial estilo WhatsApp (burbuja verde + auricular blanco)
@@ -593,83 +597,187 @@ export interface GenerarContratoPDFParams {
 }
 
 /**
- * Genera el documento PDF de CONTRATO privado (por cliente / medidor)
- * - Encabezado: Logo, RUC, Timbrado vigente, "CONTRATO DE PRESTACIÓN DE SERVICIO DE AGUA POTABLE", Fecha de emisión.
- * - Introducción: Datos del propietario, cliente y datos catastrales del medidor (lote, manzana, cédula catastral).
- * - Cláusulas 1 a 8: Tarifas dinámicas (consumo mínimo, excedente, ERSSAN), vencimientos, mora fija, corte y reconexión.
- * - Firmas: Línea para firma del prestador, línea para firma del usuario, lugar y fecha.
+ * Genera el documento PDF de CONTRATO PRIVADO en formato Oficio (8.5 x 13 pulgadas = 215.9 x 330.2 mm)
+ * - Logo exclusivo: src/assets/icono_contrato.png arriba (28 mm) y también como sello bajo "Sello:" (24 mm)
+ * - Márgenes: superior 9 mm (0.9 cm), laterales estándar 20 mm, inferior <= 2.5 cm (límite 11 mm)
+ * - Todo el contrato (reglamentos 1° a 16°, fecha, sello y firmas) integrado en 1 sola hoja Oficio aprovechando el espacio vertical
+ * - Todos los datos dinámicos (incluyendo el C.I.P. del usuario en la firma) en negrita
  */
 export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   const { cliente, medidores = [] } = params;
-  const contrato: Contrato = params.contrato ?? {
-    id: `con-${cliente.id}`,
-    cliente_id: cliente.id,
-    fecha_inicio: cliente.fecha_alta || new Date().toISOString().split('T')[0],
-    fecha_fin: null,
-    condiciones: 'Suministro de agua potable conforme a normativas de ERSSAN.',
-    estado: 'vigente',
-  };
   const tarifas: TarifaConfig = (params.tarifas ?? params.tarifa)!;
   const medidorPrincipal: Medidor | undefined = params.medidor ?? medidores[0];
 
+  // Oficio 8.5 x 13 pulgadas (215.9 x 330.2 mm)
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: 'a4',
+    format: [215.9, 330.2],
   });
 
-  const pageWidth = 210;
-  const pageHeight = 297;
-  const margin = 20;
-  const contentWidth = pageWidth - margin * 2;
-  let y = 14;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const marginLeft = 20;
+  const marginRight = 20;
+  const marginTop = 9; // 0.9 cm margen superior para el logo
+  const marginBottom = 11;
+  const contentWidth = pageWidth - marginLeft - marginRight;
+  const contentCenterX = marginLeft + contentWidth / 2;
+  const maxY = pageHeight - marginBottom;
+  let y = marginTop;
 
   const asegurarEspacio = (altoNecesario: number) => {
-    if (y + altoNecesario > pageHeight - 16) {
+    if (y + altoNecesario > maxY) {
       doc.addPage();
-      y = 18;
+      y = marginTop;
     }
   };
 
-  // Encabezado con Logo + datos legales
-  const logoW = 42;
-  const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
-  doc.addImage(LOGO_PNG_DATA_URL, 'PNG', margin, y, logoW, logoH);
+  // 1. Logo exclusivo del contrato (icono_contrato.png), centrado (28 mm)
+  const logoW = 28;
+  const logoH = Number((logoW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
+  const logoX = contentCenterX - logoW / 2;
+  doc.addImage(LOGO_CONTRATO_PNG_DATA_URL, 'PNG', logoX, y, logoW, logoH);
+  y += logoH + 5.5;
 
-  const datosTimbradoContrato = resolverDatosTimbrado(tarifas);
-  const xLeg = margin + logoW + 4;
+  // 2. Título y subtítulo centrados
   doc.setTextColor(0, 0, 0);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
-  doc.text(`RUC: ${EMPRESA_LEGAL.ruc} — TIMBRADO N°: ${datosTimbradoContrato.timbrado}`, xLeg, y + 3.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
-  doc.text(`Inicio Vigencia: ${datosTimbradoContrato.inicioVigencia} • Fin Vigencia: ${datosTimbradoContrato.finVigencia}`, xLeg, y + 7.8);
-  doc.text(`${EMPRESA_LEGAL.ubicacion} — Regulado por ERSSAN`, xLeg, y + 12.1);
+  doc.setFontSize(17.5);
+  doc.text('CONTRATO PRIVADO', contentCenterX, y, { align: 'center' });
+  y += 6.8;
 
-  y += logoH + 4;
-  doc.setLineWidth(0.4);
-  doc.line(margin, y, pageWidth - margin, y);
-  y += 7;
-
-  // Título
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
-  doc.text('CONTRATO DE PRESTACIÓN DE SERVICIO DE AGUA POTABLE', pageWidth / 2, y, {
-    align: 'center',
-  });
+  doc.setFontSize(11.3);
+  const subtitleLines = doc.splitTextToSize(
+    'Contrato Privado entre una Empresa Abastecedora de Agua Potable y un Usuario.',
+    contentWidth - 8
+  ) as string[];
+  for (const sLine of subtitleLines) {
+    doc.text(sLine, contentCenterX, y, { align: 'center' });
+    y += 5;
+  }
+  y += 3;
 
-  y += 5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const fechaEmision = contrato.fecha_inicio || new Date().toISOString().split('T')[0];
-  doc.text(`Fecha de Emisión: ${fechaEmision} • Contrato N°: ${contrato.id.toUpperCase()}`, pageWidth / 2, y, {
-    align: 'center',
-  });
+  // Helpers de formato numérico y escritura justificada con negritas inline y salto de página automático
+  const fmtMonto = (monto: number) =>
+    Math.round(Number(monto) || 0)
+      .toLocaleString('es-PY')
+      .replace(/,/g, '.');
 
-  y += 8;
+  interface SegmentoTexto {
+    text: string;
+    bold?: boolean;
+  }
 
-  // Introducción con datos del titular y datos catastrales del medidor
+  interface TokenPalabra {
+    text: string;
+    bold: boolean;
+    width: number;
+  }
+
+  const escribirParrafoSegmentos = (
+    segmentos: SegmentoTexto[],
+    options?: {
+      fontSize?: number;
+      gapAfter?: number;
+      justify?: boolean;
+      lineHeightFactor?: number;
+    }
+  ) => {
+    const fontSize = options?.fontSize ?? 10.4;
+    const gapAfter = options?.gapAfter ?? 2.2;
+    const justify = options?.justify ?? true;
+    const lineHeightFactor = options?.lineHeightFactor ?? 1.22;
+    const lineHeight = Number(((fontSize * lineHeightFactor * 25.4) / 72).toFixed(2));
+
+    doc.setFontSize(fontSize);
+    doc.setFont('helvetica', 'normal');
+    const spaceWidth = doc.getTextWidth(' ');
+
+    const palabras: TokenPalabra[] = [];
+    let pegadoAlAnterior = false;
+
+    for (const seg of segmentos) {
+      const bold = Boolean(seg.bold);
+      doc.setFont('helvetica', bold ? 'bold' : 'normal');
+      const partes = seg.text.split(/(\s+)/);
+      for (const parte of partes) {
+        if (!parte) continue;
+        if (/^\s+$/.test(parte)) {
+          pegadoAlAnterior = false;
+          continue;
+        }
+        if (pegadoAlAnterior && palabras.length > 0 && /^[,.;:)\]]+$/.test(parte)) {
+          palabras[palabras.length - 1] = {
+            ...palabras[palabras.length - 1],
+            text: palabras[palabras.length - 1].text + parte,
+            width: palabras[palabras.length - 1].width + doc.getTextWidth(parte),
+          };
+        } else {
+          palabras.push({
+            text: parte,
+            bold,
+            width: doc.getTextWidth(parte),
+          });
+        }
+        pegadoAlAnterior = true;
+      }
+      if (seg.text.length > 0 && /\s$/.test(seg.text)) {
+        pegadoAlAnterior = false;
+      }
+    }
+
+    if (palabras.length === 0) return;
+
+    const lines: TokenPalabra[][] = [];
+    let currentLine: TokenPalabra[] = [];
+    let currentWidth = 0;
+
+    for (const word of palabras) {
+      const neededWidth =
+        currentLine.length === 0 ? word.width : currentWidth + spaceWidth + word.width;
+      if (currentLine.length > 0 && neededWidth > contentWidth) {
+        lines.push(currentLine);
+        currentLine = [word];
+        currentWidth = word.width;
+      } else {
+        currentLine.push(word);
+        currentWidth = neededWidth;
+      }
+    }
+    if (currentLine.length > 0) {
+      lines.push(currentLine);
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      if (y + lineHeight > maxY) {
+        doc.addPage();
+        y = marginTop;
+      }
+      const lineWords = lines[i];
+      const isLastLine = i === lines.length - 1;
+      const totalWordsWidth = lineWords.reduce((acc, w) => acc + w.width, 0);
+      const wordGap =
+        justify && !isLastLine && lineWords.length > 1
+          ? (contentWidth - totalWordsWidth) / (lineWords.length - 1)
+          : spaceWidth;
+
+      let cursorX = marginLeft;
+      for (let k = 0; k < lineWords.length; k++) {
+        const w = lineWords[k];
+        doc.setFont('helvetica', w.bold ? 'bold' : 'normal');
+        doc.setFontSize(fontSize);
+        doc.text(w.text, cursorX, y);
+        cursorX += w.width + (k < lineWords.length - 1 ? wordGap : 0);
+      }
+      y += lineHeight;
+    }
+
+    y += gapAfter;
+  };
+
+  // 3. Párrafo de introducción con datos dinámicos del cliente y medidor en negrita
   const nombreCliente = (cliente.nombre_completo || '--').trim();
   const documentoCliente = (cliente.documento || '--').trim();
   const direccionCliente = (cliente.direccion || medidorPrincipal?.direccion || '--').trim();
@@ -677,116 +785,281 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   const manzana = (medidorPrincipal?.manzana || '').trim();
   const cedulaCatastral = (medidorPrincipal?.cedula_catastral || '').trim();
 
-  let segmentoLoteManzana = '';
+  const segmentosIntro: SegmentoTexto[] = [
+    {
+      text: "El señor Leo Placzek e Hija con C.I. N° 1.977.724, en carácter de propietarios y administradores de la empresa abastecedora de agua potable, Pozo Artesiano San Gabriel, Mboi'y- Itauguá, y por la otra parte el usuario señor(a) ",
+    },
+    { text: nombreCliente, bold: true },
+    { text: ' con C.I. N° ' },
+    { text: documentoCliente, bold: true },
+    { text: ', domiciliado ' },
+    { text: direccionCliente, bold: true },
+  ];
+
   if (lote && manzana) {
-    segmentoLoteManzana = `, en el Lote N° ${lote} Manzana ${manzana}`;
+    segmentosIntro.push({ text: ' en lote N° ' });
+    segmentosIntro.push({ text: lote, bold: true });
+    segmentosIntro.push({ text: ' manzana ' });
+    segmentosIntro.push({ text: manzana, bold: true });
   } else if (lote) {
-    segmentoLoteManzana = `, en el Lote N° ${lote}`;
+    segmentosIntro.push({ text: ' en lote N° ' });
+    segmentosIntro.push({ text: lote, bold: true });
   } else if (manzana) {
-    segmentoLoteManzana = `, en la Manzana ${manzana}`;
+    segmentosIntro.push({ text: ' en manzana ' });
+    segmentosIntro.push({ text: manzana, bold: true });
   }
 
-  const segmentoCatastral = cedulaCatastral
-    ? ` con cuenta corriente catastral N° ${cedulaCatastral}`
-    : '';
+  if (cedulaCatastral) {
+    segmentosIntro.push({ text: ' con cuenta corriente catastral N° ' });
+    segmentosIntro.push({ text: cedulaCatastral, bold: true });
+  }
 
-  const textoIntroduccion =
-    `El señor Leo Placzek e Hija con C.I. N° 1.977.724, en carácter de propietarios y administradores de la empresa abastecedora de agua potable, Pozo Artesiano San Gabriel, Mboi'y - Itauguá, y por la otra parte el usuario señor(a) ${nombreCliente} con C.I. N° ${documentoCliente}, domiciliado en ${direccionCliente}${segmentoLoteManzana}${segmentoCatastral}, convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.`;
+  segmentosIntro.push({
+    text: ' convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.',
+  });
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const linesIntro = doc.splitTextToSize(textoIntroduccion, contentWidth);
-  doc.text(linesIntro, margin, y);
-  y += linesIntro.length * 4.2 + 4.5;
+  escribirParrafoSegmentos(segmentosIntro, { fontSize: 10.4, gapAfter: 3.4 });
 
-  const numMedidorTexto = medidorPrincipal ? `N° ${medidorPrincipal.numero_medidor}` : 'a ser asignado';
-  const direccionTerreno = medidorPrincipal?.direccion?.trim() || direccionCliente;
-
-  const escribirClausula = (titulo: string, parrafos: string[]) => {
-    asegurarEspacio(12);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.8);
-    doc.text(titulo, margin, y);
-    y += 4.2;
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.3);
-    for (const p of parrafos) {
-      const linesP = doc.splitTextToSize(p, contentWidth);
-      asegurarEspacio(linesP.length * 4 + 2);
-      doc.text(linesP, margin, y);
-      y += linesP.length * 4 + 1;
-    }
-    y += 2;
-  };
-
-  escribirClausula('CLÁUSULA 1. OBJETO DEL CONTRATO', [
-    `Constituye objeto del presente contrato la prestación continua del servicio de agua potable en el medidor ${numMedidorTexto} ubicado en ${direccionTerreno}, bajo las condiciones y normas reglamentarias aprobadas por el Ente Regulador de Servicios Sanitarios (ERSSAN).`,
-  ]);
-
-  escribirClausula('CLÁUSULA 2. CUSTODIA DEL MEDIDOR', [
-    `El usuario se obliga a custodiar y resguardar el medidor instalado en su propiedad, absteniéndose de manipular, alterar o realizar derivaciones clandestinas en la red distribuidora.`,
-  ]);
-
-  escribirClausula('CLÁUSULA 3. TARIFAS', [
-    `• CERO CONSUMO A 0,99 M³: ${formatGs(tarifas.monto_minimo_consumo)} mensuales (tarifa básica mínima).`,
-    `• CONSUMO DE 1 M³ A ${tarifas.consumo_minimo_m3} M³: ${formatGs(tarifas.monto_minimo_consumo)} mensuales (consumo mínimo).`,
-    `• M³ EXCEDENTES (a partir de ${tarifas.consumo_minimo_m3 + 1} m³): ${formatGs(tarifas.precio_m3)} por cada metro cúbico adicional.`,
-    `• Canon regulatorio ERSSAN: ${tarifas.erssan_porcentaje}% sobre la suma de los conceptos facturados.`,
-  ]);
-
-  escribirClausula('CLÁUSULA 4. LECTURA Y FACTURACIÓN', [
-    `La lectura del consumo se efectuará mensualmente y se emitirá la boleta correspondiente detallando lectura anterior, lectura actual, consumo en m³ y los conceptos aplicables.`,
-  ]);
-
-  escribirClausula('CLÁUSULA 5. VENCIMIENTO DE PAGO', [
-    `Las boletas normales (1ra y 2da boleta) vencen el último día del mes; al acumularse una 3ra boleta impaga, el vencimiento operará el día ${tarifas.dia_vencimiento_tercera_boleta} del mes.`,
-  ]);
-
-  escribirClausula('CLÁUSULA 6. MORA', [
-    `El atraso en el pago de cada boleta vencida generará un recargo fijo por atraso de ${formatGs(tarifas.monto_mora_fijo)} por medidor (no se calcula en porcentaje).`,
-  ]);
-
-  escribirClausula('CLÁUSULA 7. RESPONSABILIDAD POR PÉRDIDAS INTERNAS', [
-    `Las instalaciones internas posteriores al medidor son de exclusiva responsabilidad del usuario, quien asumirá el importe correspondiente al volumen registrado por pérdidas o fugas dentro de su predio.`,
-  ]);
-
-  escribirClausula('CLÁUSULA 8. SUSPENSIÓN Y RECONEXIÓN', [
-    `La acumulación de 3 boletas impagas no regularizadas tras el día ${tarifas.dia_vencimiento_tercera_boleta} faculta al prestador a proceder a la suspensión física (corte) del servicio, permaneciendo la mora congelada durante el corte. Para la reconexión del servicio el usuario deberá regularizar su deuda acumulada y abonar el costo de reconexión de ${formatGs(tarifas.monto_reconexion)}.`,
-  ]);
-
-  // FIRMAS
-  asegurarEspacio(42);
-  y += 6;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  doc.text(`Lugar y Fecha: Mboi'y, Itauguá, Paraguay — ${fechaEmision}`, margin, y);
-  y += 20;
-
-  // Líneas de firma
-  const anchoFirma = 65;
-  const xFirma1 = margin + 5;
-  const xFirma2 = pageWidth - margin - anchoFirma - 5;
-
-  doc.setLineWidth(0.3);
-  doc.line(xFirma1, y, xFirma1 + anchoFirma, y);
-  doc.line(xFirma2, y, xFirma2 + anchoFirma, y);
-
-  y += 4.5;
+  // 4. Los Reglamentos (texto fijo exacto + negritas en números y datos dinámicos)
+  asegurarEspacio(7);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8);
-  doc.text('POR EL PRESTADOR', xFirma1 + anchoFirma / 2, y, { align: 'center' });
-  doc.text('POR EL USUARIO', xFirma2 + anchoFirma / 2, y, { align: 'center' });
+  doc.setFontSize(10.8);
+  doc.text('LOS REGLAMENTOS:', marginLeft, y);
+  y += 5.3;
 
-  y += 4;
+  const montoMinimoTxt = fmtMonto(tarifas.monto_minimo_consumo);
+  const consumoMinimoM3 = Math.round(Number(tarifas.consumo_minimo_m3) || 0);
+  const precioM3Txt = fmtMonto(tarifas.precio_m3);
+  const montoMoraTxt = fmtMonto(tarifas.monto_mora_fijo);
+  const montoReconexionTxt = fmtMonto(tarifas.monto_reconexion);
+
+  escribirParrafoSegmentos([
+    { text: '1°)', bold: true },
+    {
+      text: ' La Aguateria San Gabriel se compromete a garantizar que el usuario reciba agua potable de forma permanente y sin cortes en su domicilio. Este compromiso solo cesará si la propiedad es abandonada o no registra consumo durante más de un año a partir de la fecha de suscripción del contrato.',
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '2°)', bold: true },
+    { text: ' La conexión a la red de agua potable costará: al contado Gs ' },
+    { text: '1.600.000', bold: true },
+    { text: ' o entrega Gs. ' },
+    { text: '300.000', bold: true },
+    { text: ' y ' },
+    { text: '20', bold: true },
+    { text: ' cuotas mensuales de Gs ' },
+    { text: '80.000.', bold: true },
+  ]);
+
+  // 3°) LAS TARIFAS con saltos de línea respetados y líneas en negrita con puntos guía
+  asegurarEspacio(21);
+  const lineH = Number(((10.4 * 1.22 * 25.4) / 72).toFixed(2));
+  doc.setFontSize(10.4);
+  doc.setFont('helvetica', 'bold');
+  doc.text('3°)', marginLeft, y);
+  const ancho3 = doc.getTextWidth('3°) ');
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  doc.text('POZO ARTESIANO SAN GABRIEL', xFirma1 + anchoFirma / 2, y, { align: 'center' });
-  doc.text(nombreCliente, xFirma2 + anchoFirma / 2, y, { align: 'center' });
+  doc.text('LAS TARIFAS:', marginLeft + ancho3, y);
+  y += lineH;
 
-  y += 3.5;
-  doc.text(`RUC: ${EMPRESA_LEGAL.ruc} • Firma Autorizada`, xFirma1 + anchoFirma / 2, y, { align: 'center' });
-  doc.text(`Doc: ${documentoCliente}`, xFirma2 + anchoFirma / 2, y, { align: 'center' });
+  doc.setFont('helvetica', 'bold');
+  const lineasTarifas = [
+    `“CERO CONSUMO A 0,99 M³ ........................ ${montoMinimoTxt} GS. (MANTENIMIENTO)”`,
+    `“CONSUMO DE 1 M³ A ${consumoMinimoM3} M³ ................... ${montoMinimoTxt} GS.”`,
+    `“M³ EXCEDENTES ....................... ${precioM3Txt} GS.”`,
+  ];
+  for (const lineaTarifa of lineasTarifas) {
+    const subLines = doc.splitTextToSize(lineaTarifa, contentWidth) as string[];
+    asegurarEspacio(subLines.length * lineH);
+    doc.text(subLines, marginLeft, y);
+    y += subLines.length * lineH;
+  }
+  y += 2.2;
+
+  escribirParrafoSegmentos([
+    { text: '4°)', bold: true },
+    {
+      text: ' De acuerdo a los reajustes económicos nacionales, se produzcan nuestros reajustes también.',
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '5°)', bold: true },
+    {
+      text: " El pago por el consumo mensual será abonado desde el 1 al 10 de cada mes en oficina de aguateria San Gabriel, Mboi'y-Itauguá, previa entrega de las facturas a domicilio de los usuarios.",
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '6°)', bold: true },
+    { text: ' Por atraso en el pago hay recargo de ' },
+    { text: montoMoraTxt, bold: true },
+    { text: ' Gs.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '7°)', bold: true },
+    { text: ' No se permite suministrar agua a propiedades que no pertenezcan a esta instalación.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '8°)', bold: true },
+    {
+      text: ' La aguateria optará por suspensión del suministro de agua a los usuarios morosos con un atraso en el pago de ',
+    },
+    { text: '100', bold: true },
+    { text: ' (cien) días, con previo aviso de ' },
+    { text: '7', bold: true },
+    { text: ' (siete) días por escrito. Costo de suspensión Gs. ' },
+    { text: '30.000', bold: true },
+    { text: ' Costo de reconexión ' },
+    { text: montoReconexionTxt, bold: true },
+    { text: ' Gs.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '9°)', bold: true },
+    {
+      text: ' La empresa aguatera bajo ningún concepto devolverá el monto abonado por conexión a la red de agua potable, a usuarios que abandonara su predio.',
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '10°)', bold: true },
+    {
+      text: ' La empresa aguatera a fin de garantizar su conducta a los usuarios pone en aval: su trabajo y equipos instalados quedando sobre entendidos por averias, tempestades climáticas, sin suministro de corriente eléctrica proveniente de ANDE etc.. que para un buen suministro de agua potable el propietario del predio debe contar con un tanque de agua de reserva.',
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '11°)', bold: true },
+    { text: ' La instalación del agua ("nicho") debe ser fuera del terreno y tener libre acceso para trabajos.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '12°)', bold: true },
+    { text: ' El nicho solo lo manipula personal autorizado por la aguateria, de no respetar se cobrará multa.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '13°)', bold: true },
+    { text: ' Instalación clandestina o robo del agua tendrá inmediata suspensión y multa.' },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '14°)', bold: true },
+    {
+      text: ' Circunstancias ajenas a la aguateria que comprometan la integridad del suministro tal y como se instalaron serán remunerados por el propietario o inquilinato del terreno.',
+    },
+  ]);
+
+  escribirParrafoSegmentos([
+    { text: '15°)', bold: true },
+    {
+      text: ' Abonar el agua corresponde pagar el total de la boleta, siendo así quede un remanente se cobrará dicho monto al siguiente período de facturación más recargo por mora.',
+    },
+  ]);
+
+  escribirParrafoSegmentos(
+    [
+      { text: '16°)', bold: true },
+      {
+        text: ' Cualquier causa, razón o circunstancia no prevista en el presente contrato-documento, las partes se comprometen a solucionarlo en forma pacífica y amistosa. En prueba de conformidad y aceptación de ambas partes, se firma en dos ejemplares el presente documento.',
+      },
+    ],
+    { gapAfter: 3.4 }
+  );
+
+  // 5. Fecha dinámica (en negrita)
+  const mesesMayus = [
+    'ENERO',
+    'FEBRERO',
+    'MARZO',
+    'ABRIL',
+    'MAYO',
+    'JUNIO',
+    'JULIO',
+    'AGOSTO',
+    'SEPTIEMBRE',
+    'OCTUBRE',
+    'NOVIEMBRE',
+    'DICIEMBRE',
+  ];
+  const ahora = new Date();
+  const diaActual = String(ahora.getDate());
+  const mesActualMayus = mesesMayus[ahora.getMonth()];
+  const anioActual = String(ahora.getFullYear());
+
+  escribirParrafoSegmentos(
+    [
+      { text: 'Itauguá, a los ' },
+      { text: diaActual, bold: true },
+      { text: ' días de ' },
+      { text: mesActualMayus, bold: true },
+      { text: ' del ' },
+      { text: `${anioActual}.`, bold: true },
+    ],
+    { fontSize: 10.4, justify: false, gapAfter: 4 }
+  );
+
+  // 6. Bloque de firmas y sello integrado en la misma hoja (con el sello oficial debajo de "Sello:")
+  asegurarEspacio(32);
+  const yInicioFirmas = y + 3;
+  const anchoLineaFirma = 55;
+  const xCentroIzq = marginLeft + anchoLineaFirma / 2;
+  const xCentroMedio = contentCenterX;
+  const xCentroDer = pageWidth - marginRight - anchoLineaFirma / 2;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.6);
+  doc.text('Firma:', xCentroIzq, yInicioFirmas, { align: 'center' });
+  doc.text('Sello:', xCentroMedio, yInicioFirmas, { align: 'center' });
+  doc.text('Firma:', xCentroDer, yInicioFirmas, { align: 'center' });
+
+  // Sello circular de la aguatería debajo de "Sello:"
+  const selloW = 24;
+  const selloH = Number((selloW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
+  doc.addImage(
+    LOGO_CONTRATO_PNG_DATA_URL,
+    'PNG',
+    xCentroMedio - selloW / 2,
+    yInicioFirmas + 3,
+    selloW,
+    selloH
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.4);
+  doc.text('Administración de Aguatería', xCentroIzq, yInicioFirmas + 4.6, { align: 'center' });
+  doc.text('Usuario – Propietario de Predio', xCentroDer, yInicioFirmas + 4.6, { align: 'center' });
+
+  const yLineaFirma = y + 25.5;
+  doc.setLineWidth(0.35);
+  doc.line(marginLeft, yLineaFirma, marginLeft + anchoLineaFirma, yLineaFirma);
+  doc.line(
+    pageWidth - marginRight - anchoLineaFirma,
+    yLineaFirma,
+    pageWidth - marginRight,
+    yLineaFirma
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.4);
+  doc.text('C.I.P. N° 1.977.724', xCentroIzq, yLineaFirma + 4.5, { align: 'center' });
+
+  // C.I.P. del usuario con número dinámico en negrita y espaciado limpio
+  const prefijoCip = 'C.I.P. N°';
+  doc.setFont('helvetica', 'normal');
+  const anchoPrefijoCip = doc.getTextWidth(prefijoCip);
+  const espacioCip = Math.max(doc.getTextWidth(' '), 1.2);
+  doc.setFont('helvetica', 'bold');
+  const anchoDocUsuario = doc.getTextWidth(documentoCliente);
+  const xCipUsuario = xCentroDer - (anchoPrefijoCip + espacioCip + anchoDocUsuario) / 2;
+  doc.setFont('helvetica', 'normal');
+  doc.text(prefijoCip, xCipUsuario, yLineaFirma + 4.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text(documentoCliente, xCipUsuario + anchoPrefijoCip + espacioCip, yLineaFirma + 4.5);
 
   return doc;
 }

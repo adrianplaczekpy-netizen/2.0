@@ -3991,7 +3991,7 @@ test('44. PDFs de Factura Legal (boleta, comprobante y contrato) reflejan timbra
   assert.ok(!reciboRaw.includes('15/11/2026'));
   assert.ok(!reciboRaw.includes('15/11/2027'));
 
-  // 4) Contrato PDF usa el timbrado y vigencias configurados
+  // 4) Contrato Privado usa formato Legal, logo exclusivo y texto reglamentario con tarifas vigentes
   const contratoPdf = generarContratoPDF({
     cliente: cli,
     contrato: {
@@ -4006,9 +4006,8 @@ test('44. PDFs de Factura Legal (boleta, comprobante y contrato) reflejan timbra
     tarifa: tarifaCustom,
   });
   const contratoRaw = Buffer.from(contratoPdf.output('arraybuffer')).toString('latin1');
-  assert.ok(contratoRaw.includes('20998877'));
-  assert.ok(contratoRaw.includes('15/11/2026'));
-  assert.ok(contratoRaw.includes('15/11/2027'));
+  assert.ok(contratoRaw.includes('CONTRATO PRIVADO'));
+  assert.ok(contratoRaw.includes('1.977.724'));
 });
 
 test('50. generarBoletaTermica80mm genera ticket vertical 80mm completo sin datos fiscales y FacturaDetalleModal muestra botón Imprimir Ticket 80mm', () => {
@@ -4499,7 +4498,7 @@ test('52. limpiarDescripcionConceptoPDF y PDFs A4/A5/80mm conservan número de c
   assert.ok(!texto80.includes('(14 M'), 'Ticket 80mm debe seguir limpiando m³ de consumo');
 });
 
-test('53. generarContratoPDF usa tarifas dinámicas (Cláusulas 3, 6 y 8) y campos catastrales del medidor con omisión limpia si están vacíos', () => {
+test('53. generarContratoPDF usa formato Legal, logo exclusivo, reglamentos 1-16 exactos, tarifas dinámicas, firmas y salto de página automático', () => {
   const cli: Cliente = {
     id: 'cli-con-53',
     nombre_completo: 'Carlos Alberto Rojas',
@@ -4541,27 +4540,63 @@ test('53. generarContratoPDF usa tarifas dinámicas (Cláusulas 3, 6 y 8) y camp
     medidor: medCompleto,
     tarifas: tarifasCustom,
   });
-  const textoCompleto = extraerTextoPdf(
-    Buffer.from(docCompleto.output('arraybuffer')).toString('latin1')
-  );
+  // Formato Oficio 8.5 x 13 pulgadas: 215.9 x 330.2 mm
+  assert.ok(Math.abs(docCompleto.internal.pageSize.getWidth() - 215.9) < 0.2, 'Ancho debe ser 8.5 pulgadas (215.9 mm)');
+  assert.ok(Math.abs(docCompleto.internal.pageSize.getHeight() - 330.2) < 0.2, 'Alto debe ser 13 pulgadas (330.2 mm)');
+  assert.equal(docCompleto.getNumberOfPages(), 1, 'Contrato estándar con firmas y sello debe caber completo en 1 hoja Oficio');
 
-  // Introducción: propietario + cliente + datos catastrales
+  const rawCompleto = Buffer.from(docCompleto.output('arraybuffer')).toString('latin1');
+  const textoCompleto = extraerTextoPdf(rawCompleto);
+
+  // Encabezado, introducción + datos catastrales
+  assert.ok(textoCompleto.includes('CONTRATO PRIVADO'), 'Debe incluir título CONTRATO PRIVADO');
+  assert.ok(
+    textoCompleto.includes('Contrato Privado entre una Empresa Abastecedora de Agua Potable y un Usuario.'),
+    'Debe incluir subtítulo'
+  );
   assert.ok(textoCompleto.includes('1.977.724'), 'Debe incluir C.I. del propietario');
   assert.ok(textoCompleto.includes('Carlos Alberto Rojas'), 'Debe incluir nombre del cliente');
   assert.ok(textoCompleto.includes('4.123.456'), 'Debe incluir C.I. del cliente');
-  assert.ok(textoCompleto.includes('Lote N') && textoCompleto.includes('14 Manzana 3'), 'Debe incluir Lote N° 14 Manzana 3');
+  assert.ok(textoCompleto.includes('en lote N') && textoCompleto.includes('14') && textoCompleto.includes('manzana 3'), 'Debe incluir en lote N° 14 manzana 3');
   assert.ok(textoCompleto.includes('27-0155-04'), 'Debe incluir cuenta corriente catastral');
   assert.ok(textoCompleto.includes('responsabilidades civiles'), 'Debe incluir cierre de introducción');
 
-  // Cláusula 3 (Tarifas dinámicas)
-  assert.ok(textoCompleto.includes('CERO CONSUMO A 0,99 M'), 'Debe incluir tramo CERO CONSUMO A 0,99 M³');
-  assert.ok(textoCompleto.includes('CONSUMO DE 1 M') && textoCompleto.includes('A 8 M'), 'Debe usar tarifas.consumo_minimo_m3 dinámico');
-  assert.ok(textoCompleto.includes('42.000 Gs.'), 'Debe usar tarifas.monto_minimo_consumo dinámico');
-  assert.ok(textoCompleto.includes('5.500 Gs.'), 'Debe usar tarifas.precio_m3 dinámico');
+  // Reglamentos 1° a 16° + tarifas dinámicas con líneas punteadas (3°, 6°, 8°)
+  assert.ok(textoCompleto.includes('LOS REGLAMENTOS:'), 'Debe incluir sección LOS REGLAMENTOS');
+  assert.ok(
+    textoCompleto.includes('CERO CONSUMO A 0,99 M') && textoCompleto.includes('... 42.000 GS. (MANTENIMIENTO)'),
+    'Cláusula 3 debe incluir puntos guía y monto_minimo_consumo'
+  );
+  assert.ok(
+    textoCompleto.includes('CONSUMO DE 1 M') && textoCompleto.includes('A 8 M') && textoCompleto.includes('... 42.000 GS.'),
+    'Cláusula 3 debe incluir puntos guía y consumo_minimo_m3 dinámico'
+  );
+  assert.ok(
+    textoCompleto.includes('EXCEDENTES') && textoCompleto.includes('... 5.500 GS.'),
+    'Cláusula 3 debe incluir puntos guía y precio_m3 dinámico'
+  );
+  assert.ok(textoCompleto.includes('recargo de 7.500 Gs.'), 'Cláusula 6 debe usar monto_mora_fijo dinámico');
+  assert.ok(textoCompleto.includes('Costo de reconexi') && textoCompleto.includes('95.000 Gs.'), 'Cláusula 8 debe usar monto_reconexion dinámico');
+  assert.ok(textoCompleto.includes('16'), 'Debe incluir hasta la cláusula 16°');
 
-  // Cláusula 6 (Mora) y Cláusula 8 (Suspensión / Reconexión)
-  assert.ok(textoCompleto.includes('7.500 Gs.'), 'Debe usar tarifas.monto_mora_fijo dinámico');
-  assert.ok(textoCompleto.includes('95.000 Gs.'), 'Debe usar tarifas.monto_reconexion dinámico');
+  // Fecha dinámica y bloque de firmas con C.I.P. dinámico en negrita
+  const anioActual = String(new Date().getFullYear());
+  assert.ok(textoCompleto.includes('Itaugu') && textoCompleto.includes(anioActual), 'Debe incluir fecha dinámica en Itauguá');
+  assert.ok(textoCompleto.includes('Administraci') && textoCompleto.includes('Sello:') && textoCompleto.includes('Propietario de Predio'), 'Debe incluir bloque Firma / Sello / Firma');
+  assert.ok(textoCompleto.includes('C.I.P. N') && textoCompleto.includes('4.123.456'), 'Debe incluir C.I.P. del usuario bajo la firma');
+  // Verificar que el último (4.123.456) emitido en el bloque de firma esté precedido por fuente Bold (/F2)
+  const idxFirmaDoc = rawCompleto.lastIndexOf('(4.123.456) Tj');
+  assert.ok(idxFirmaDoc > 0, 'Debe emitir el C.I.P. del usuario como texto individual en el bloque de firma');
+  const segmentoPrevioFirma = rawCompleto.slice(Math.max(0, idxFirmaDoc - 120), idxFirmaDoc);
+  assert.ok(segmentoPrevioFirma.includes('/F2 '), 'El C.I.P. dinámico en la firma del usuario debe renderizarse en negrita (/F2)');
+
+  // Verificar que pdfService usa LOGO_CONTRATO_PNG_DATA_URL exclusivamente en generarContratoPDF y conserva LOGO_PNG_DATA_URL en otros PDFs
+  const pdfServiceSrc = fs.readFileSync(new URL('./pdfService.ts', import.meta.url), 'utf8');
+  assert.ok(pdfServiceSrc.includes('LOGO_CONTRATO_PNG_DATA_URL'), 'pdfService.ts debe importar el logo exclusivo del contrato');
+  const contratoRefs = pdfServiceSrc.match(/LOGO_CONTRATO_PNG_DATA_URL/g)?.length ?? 0;
+  const generalLogoRefs = pdfServiceSrc.match(/LOGO_PNG_DATA_URL/g)?.length ?? 0;
+  assert.equal(contratoRefs, 3, 'LOGO_CONTRATO_PNG_DATA_URL debe usarse solo en import, encabezado y sello de generarContratoPDF');
+  assert.ok(generalLogoRefs >= 4, 'Los demás PDFs (boleta, comprobante, ticket térmico) deben conservar LOGO_PNG_DATA_URL');
 
   // Omisión limpia cuando lote, manzana y cedula_catastral están vacíos
   const medSinCatastro: Medidor = {
@@ -4578,10 +4613,21 @@ test('53. generarContratoPDF usa tarifas dinámicas (Cláusulas 3, 6 y 8) y camp
   const textoSinCatastro = extraerTextoPdf(
     Buffer.from(docSinCatastro.output('arraybuffer')).toString('latin1')
   );
-  assert.ok(!textoSinCatastro.includes('Lote N'), 'Debe omitir Lote cuando está vacío');
-  assert.ok(!textoSinCatastro.includes('Manzana'), 'Debe omitir Manzana cuando está vacía');
+  assert.ok(!textoSinCatastro.includes('en lote N'), 'Debe omitir lote cuando está vacío');
+  assert.ok(!textoSinCatastro.includes('manzana'), 'Debe omitir manzana cuando está vacía');
   assert.ok(!textoSinCatastro.includes('cuenta corriente catastral'), 'Debe omitir cédula catastral cuando está vacía');
   assert.ok(textoSinCatastro.includes('convienen en celebrar el presente contrato'), 'La oración introductoria debe cerrar limpiamente');
+
+  // Salto de página automático cuando el texto es muy largo (supera la hoja Oficio estándar)
+  const docLargo = generarContratoPDF({
+    cliente: {
+      ...cli,
+      direccion: 'Fracción San Gabriel '.repeat(350).trim(),
+    },
+    medidor: medCompleto,
+    tarifas: tarifasCustom,
+  });
+  assert.ok(docLargo.getNumberOfPages() >= 2, 'Debe hacer salto de página automático cuando el contenido excede el espacio');
 });
 
 test('54. Cliente multimedidor: cada medidor genera contrato PDF independiente con sus propios datos catastrales y medidorId', async () => {
@@ -4629,17 +4675,15 @@ test('54. Cliente multimedidor: cada medidor genera contrato PDF independiente c
 
   const blob1 = await obtenerBlobContrato(cli.id, { medidorId: med1.id });
   const texto1 = extraerTextoPdf(Buffer.from(await blob1.arrayBuffer()).toString('latin1'));
-  assert.ok(texto1.includes('medidor N') && texto1.includes('701'), 'Contrato 1 debe referenciar Medidor 701');
-  assert.ok(texto1.includes('Lote N') && texto1.includes('10 Manzana 2'), 'Contrato 1 debe incluir Lote 10 Manzana 2');
+  assert.ok(texto1.includes('en lote N') && texto1.includes('10 manzana 2'), 'Contrato 1 debe incluir lote 10 manzana 2');
   assert.ok(texto1.includes('27-0100-10'), 'Contrato 1 debe incluir cédula catastral de medidor 1');
-  assert.ok(!texto1.includes('702') && !texto1.includes('27-0200-25'), 'Contrato 1 no debe mezclar datos de medidor 2');
+  assert.ok(!texto1.includes('25 manzana 8') && !texto1.includes('27-0200-25'), 'Contrato 1 no debe mezclar datos de medidor 2');
 
   const blob2 = await obtenerBlobContrato(cli.id, { medidorId: med2.id });
   const texto2 = extraerTextoPdf(Buffer.from(await blob2.arrayBuffer()).toString('latin1'));
-  assert.ok(texto2.includes('medidor N') && texto2.includes('702'), 'Contrato 2 debe referenciar Medidor 702');
-  assert.ok(texto2.includes('Lote N') && texto2.includes('25 Manzana 8'), 'Contrato 2 debe incluir Lote 25 Manzana 8');
+  assert.ok(texto2.includes('en lote N') && texto2.includes('25 manzana 8'), 'Contrato 2 debe incluir lote 25 manzana 8');
   assert.ok(texto2.includes('27-0200-25'), 'Contrato 2 debe incluir cédula catastral de medidor 2');
-  assert.ok(!texto2.includes('701') && !texto2.includes('27-0100-10'), 'Contrato 2 no debe mezclar datos de medidor 1');
+  assert.ok(!texto2.includes('10 manzana 2') && !texto2.includes('27-0100-10'), 'Contrato 2 no debe mezclar datos de medidor 1');
 
   // Edge Function fallback también debe propagar medidorId en query string
   const requestedUrls: string[] = [];

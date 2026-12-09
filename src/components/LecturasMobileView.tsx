@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import {
+  formatearPeriodoLabel,
   getLecturasOfflineQueue,
   getDeleteMotivoFieldConfig,
   resolveOfflineStatusUi,
@@ -643,7 +644,23 @@ export const LecturasMobileView: React.FC = () => {
     numeroMedidor: !isNaN(numMedidorFiltroParsed) ? numMedidorFiltroParsed : undefined,
   });
 
-  const listaLectores = db.getLectoresList();
+  const listaLectoresOpciones = db.getLectoresOpciones();
+  const [periodosDisponibles, setPeriodosDisponibles] = useState<string[]>(() =>
+    db.getPeriodosLecturas()
+  );
+
+  useEffect(() => {
+    const periodosActualizados = db.getPeriodosLecturas();
+    setPeriodosDisponibles(periodosActualizados);
+    if (
+      filtroPeriodo !== 'todos' &&
+      periodosActualizados.length > 0 &&
+      !periodosActualizados.includes(filtroPeriodo)
+    ) {
+      setFiltroPeriodo('todos');
+      setHistorialPage(1);
+    }
+  }, [refreshTrigger, historialRes.total, subTab, filtroPeriodo]);
 
   const handleExportarExcel = () => {
     // Exporta todo el conjunto filtrado (no solo la página actual)
@@ -1603,6 +1620,7 @@ export const LecturasMobileView: React.FC = () => {
             {/* Filtro Período */}
             <div>
               <select
+                aria-label="Filtrar por período"
                 value={filtroPeriodo}
                 onChange={(e) => {
                   setFiltroPeriodo(e.target.value);
@@ -1611,16 +1629,18 @@ export const LecturasMobileView: React.FC = () => {
                 className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-800 focus:outline-hidden focus:border-blue-600"
               >
                 <option value="todos">Todos los períodos</option>
-                <option value="2025-03">2025-03 (Marzo)</option>
-                <option value="2025-02">2025-02 (Febrero)</option>
-                <option value="2025-01">2025-01 (Enero)</option>
-                <option value="2024-12">2024-12 (Diciembre)</option>
+                {periodosDisponibles.map((periodo) => (
+                  <option key={periodo} value={periodo}>
+                    {formatearPeriodoLabel(periodo)}
+                  </option>
+                ))}
               </select>
             </div>
 
             {/* Filtro Estado de Lectura */}
             <div>
               <select
+                aria-label="Filtrar por estado de lectura"
                 value={filtroEstado}
                 onChange={(e) => {
                   setFiltroEstado(e.target.value);
@@ -1637,6 +1657,7 @@ export const LecturasMobileView: React.FC = () => {
             {/* Filtro Lector */}
             <div>
               <select
+                aria-label="Filtrar por lector"
                 value={filtroLector}
                 onChange={(e) => {
                   setFiltroLector(e.target.value);
@@ -1645,9 +1666,9 @@ export const LecturasMobileView: React.FC = () => {
                 className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-800 focus:outline-hidden focus:border-blue-600"
               >
                 <option value="todos">Todos los lectores</option>
-                {listaLectores.map((lector) => (
-                  <option key={lector} value={lector}>
-                    {lector}
+                {listaLectoresOpciones.map((lector) => (
+                  <option key={lector.id} value={lector.id}>
+                    {lector.nombre}
                   </option>
                 ))}
               </select>
@@ -1786,10 +1807,16 @@ export const LecturasMobileView: React.FC = () => {
                         </td>
 
                         <td className="p-3 text-[11px] text-stone-600">
-                          <div>Por: {lec.registrado_por_nombre || lec.registrado_por}</div>
+                          <div>
+                            Por:{' '}
+                            {lec.registrado_por_nombre ||
+                              db.resolverNombreUsuario(lec.registrado_por)}
+                          </div>
                           {lec.editado_por && (
                             <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
-                              Editado por {lec.editado_por_nombre || lec.editado_por}
+                              Editado por{' '}
+                              {lec.editado_por_nombre ||
+                                db.resolverNombreUsuario(lec.editado_por)}
                             </div>
                           )}
                         </td>

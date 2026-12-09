@@ -67,10 +67,16 @@ import {
   fechaTimbradoASortKey,
   PlanCuotaConexionInput,
   calcularPlanCuotaConexion,
+  calcularPlanOtrosTrabajos,
+  FiltroTipoPago,
+  resolverTipoComprobantePago,
+  formatearDescripcionConceptoPago,
+  coincideFiltroTipoPago,
 } from './facturacionHelpers';
 import { generarFotoPlaceholder } from '../utils/imageCompressor';
 import {
   enqueueLecturaOffline,
+  extraerPeriodosLecturasOrdenados,
   getLecturasOfflineQueue,
   isOfflineOrNetworkError,
   removeLecturaOffline,
@@ -367,7 +373,11 @@ class DatabaseEngine {
         this.fetchTablePaginated(
           client,
           'lecturas',
-          (q) => q.order('fecha_lectura', { ascending: false }).order('id', { ascending: true })
+          (q) =>
+            q
+              .order('periodo', { ascending: false })
+              .order('fecha_lectura', { ascending: false })
+              .order('id', { ascending: true })
         ),
         this.fetchTablePaginated(
           client,
@@ -610,6 +620,17 @@ class DatabaseEngine {
           if (u?.id) {
             this.usuariosMap.set(u.id, u.nombre_completo || u.email || u.id);
           }
+        }
+      }
+
+      if (sessionData?.session?.user?.id) {
+        const sUser = sessionData.session.user;
+        const nombreSesion =
+          sUser.user_metadata?.nombre_completo ||
+          sUser.user_metadata?.nombre ||
+          sUser.email;
+        if (nombreSesion && !this.usuariosMap.has(sUser.id)) {
+          this.usuariosMap.set(sUser.id, nombreSesion);
         }
       }
 
@@ -1703,14 +1724,19 @@ class DatabaseEngine {
     cliente: Cliente | null;
     medidores: (Medidor & { deudaTotal: number; boletasImpagasCount: number })[];
     contratos: Contrato[];
+    planesFinanciamiento: PlanFinanciamiento[];
   } {
     const cliente = this.data.clientes.find((c) => c.id === clienteId) || null;
     if (!cliente) {
-      return { cliente: null, medidores: [], contratos: [] };
+      return { cliente: null, medidores: [], contratos: [], planesFinanciamiento: [] };
     }
 
     const medidoresCliente = this.data.medidores.filter((m) => m.cliente_id === clienteId);
+    const medidorIds = new Set(medidoresCliente.map((m) => m.id));
     const contratos = this.data.contratos.filter((co) => co.cliente_id === clienteId);
+    const planesFinanciamiento = (this.data.planes_financiamiento || [])
+      .filter((p) => p.cliente_id === clienteId || medidorIds.has(p.medidor_id))
+      .sort((a, b) => (b.fecha_registro || '').localeCompare(a.fecha_registro || ''));
 
     const medidoresEnriched = medidoresCliente.map((m) => {
       const facturasImpagas = this.data.facturas.filter(
@@ -1754,6 +1780,7 @@ class DatabaseEngine {
       cliente,
       medidores: medidoresEnriched,
       contratos,
+      planesFinanciamiento,
     };
   }
 
@@ -2446,24 +2473,36 @@ class DatabaseEngine {
     }
 
     if (lector !== 'todos') {
-      filtradas = filtradas.filter((l) => l.registrado_por === lector);
+      filtradas = filtradas.filter(
+        (l) =>
+          l.registrado_por === lector ||
+          this.resolverNombreUsuario(l.registrado_por) === lector
+      );
     }
 
     if (search) {
       filtradas = filtradas.filter((l) => {
         const med = medidoresMap.get(l.medidor_id);
         const cli = med ? clientesMap.get(med.cliente_id) : null;
+        const nombreLector = this.resolverNombreUsuario(l.registrado_por).toLowerCase();
         if (med && String(med.numero_medidor).includes(search)) return true;
         if (cli && (cli.nombre_completo.toLowerCase().includes(search) || cli.documento.includes(search))) return true;
         if (med && med.direccion.toLowerCase().includes(search)) return true;
         if (l.periodo.toLowerCase().includes(search)) return true;
+        if (nombreLector.includes(search)) return true;
         if (l.observaciones && l.observaciones.toLowerCase().includes(search)) return true;
         return false;
       });
     }
 
-    // Ordenar por fecha descendente
-    filtradas = [...filtradas].sort((a, b) => b.fecha_lectura.localeCompare(a.fecha_lectura));
+    // Ordenar por período descendente y luego fecha descendente
+    filtradas = [...filtradas].sort((a, b) => {
+      const cmpPeriodo = (b.periodo || '').localeCompare(a.periodo || '');
+      if (cmpPeriodo !== 0) return cmpPeriodo;
+      const cmpFecha = (b.fecha_lectura || '').localeCompare(a.fecha_lectura || '');
+      if (cmpFecha !== 0) return cmpFecha;
+      return (b.fecha_registro || '').localeCompare(a.fecha_registro || '');
+    });
 
     const total = filtradas.length;
     const totalPages = Math.ceil(total / limit) || 1;
@@ -2490,9 +2529,9 @@ class DatabaseEngine {
         direccion: med ? med.direccion : '',
         factura_estado: factura ? factura.estado : null,
         factura_pagada: factura ? factura.estado === 'pagada' : false,
-        registrado_por_nombre: this.usuariosMap.get(l.registrado_por) || l.registrado_por,
+        registrado_por_nombre: this.resolverNombreUsuario(l.registrado_por),
         editado_por_nombre: l.editado_por
-          ? this.usuariosMap.get(l.editado_por) || l.editado_por
+          ? this.resolverNombreUsuario(l.editado_por)
           : null,
       };
     });
@@ -2506,14 +2545,38 @@ class DatabaseEngine {
   }
 
   /**
-   * Lista de lectores registrados en el sistema
+   * Lista de lectores registrados en el sistema (nombres resueltos)
    */
   public getLectoresList(): string[] {
     const set = new Set<string>();
     for (const l of this.data.lecturas) {
-      if (l.registrado_por) set.add(l.registrado_por);
+      if (l.registrado_por) {
+        set.add(this.resolverNombreUsuario(l.registrado_por));
+      }
     }
-    return Array.from(set).sort();
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }
+
+  /**
+   * Opciones de lectores para filtros (id interno + nombre legible sin UUID crudo)
+   */
+  public getLectoresOpciones(): Array<{ id: string; nombre: string }> {
+    const porId = new Map<string, string>();
+    for (const l of this.data.lecturas) {
+      if (l.registrado_por && !porId.has(l.registrado_por)) {
+        porId.set(l.registrado_por, this.resolverNombreUsuario(l.registrado_por));
+      }
+    }
+    return Array.from(porId.entries())
+      .map(([id, nombre]) => ({ id, nombre }))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  }
+
+  /**
+   * Períodos únicos presentes en las lecturas, ordenados del más reciente al más antiguo
+   */
+  public getPeriodosLecturas(): string[] {
+    return extraerPeriodosLecturasOrdenados(this.data.lecturas);
   }
 
   /**
@@ -4132,30 +4195,17 @@ class DatabaseEngine {
       facturaSegura.fecha_pago = ahora;
 
       // Avanzar cuotas de planes de financiamiento al PAGAR la factura
-      const detallesPlan = (facturaSegura.detalles || []).filter(
-        (d) => d.concepto === 'cuota_conexion' || d.concepto === 'perdida_financiada'
-      );
-
-      for (const det of detallesPlan) {
-        const tipo = det.concepto as 'cuota_conexion' | 'perdida_financiada';
-        const plan = (this.data.planes_financiamiento || []).find(
-          (p) => p.medidor_id === medidor.id && p.tipo === tipo && p.estado === 'activo'
-        );
-        if (plan) {
-          plan.cuotas_pagadas += 1;
-          if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
-            plan.estado = 'completado';
-          }
-          if (supabase && isSupabaseConfigured) {
-            supabase
-              .from('planes_financiamiento')
-              .update({
-                cuotas_pagadas: plan.cuotas_pagadas,
-                estado: plan.estado,
-              })
-              .eq('id', plan.id)
-              .then();
-          }
+      const planesActualizados = this.avanzarCuotasPlanesAlPagarFactura(medidor.id, facturaSegura);
+      for (const plan of planesActualizados) {
+        if (supabase && isSupabaseConfigured) {
+          supabase
+            .from('planes_financiamiento')
+            .update({
+              cuotas_pagadas: plan.cuotas_pagadas,
+              estado: plan.estado,
+            })
+            .eq('id', plan.id)
+            .then();
         }
       }
     }
@@ -4598,29 +4648,17 @@ class DatabaseEngine {
       }
 
       if (nuevoSaldo === 0) {
-        const detallesPlan = (facturaSegura.detalles || []).filter(
-          (d) => d.concepto === 'cuota_conexion' || d.concepto === 'perdida_financiada'
-        );
-        for (const det of detallesPlan) {
-          const tipo = det.concepto as 'cuota_conexion' | 'perdida_financiada';
-          const plan = (this.data.planes_financiamiento || []).find(
-            (p) => p.medidor_id === medidor.id && p.tipo === tipo && p.estado === 'activo'
-          );
-          if (plan) {
-            plan.cuotas_pagadas += 1;
-            if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
-              plan.estado = 'completado';
-            }
-            const { error: planErr } = await sb
-              .from('planes_financiamiento')
-              .update({
-                cuotas_pagadas: plan.cuotas_pagadas,
-                estado: plan.estado,
-              })
-              .eq('id', plan.id);
-            if (planErr) {
-              console.warn('[DatabaseEngine] Aviso actualizando plan de financiamiento:', planErr.message);
-            }
+        const planesActualizados = this.avanzarCuotasPlanesAlPagarFactura(medidor.id, facturaSegura);
+        for (const plan of planesActualizados) {
+          const { error: planErr } = await sb
+            .from('planes_financiamiento')
+            .update({
+              cuotas_pagadas: plan.cuotas_pagadas,
+              estado: plan.estado,
+            })
+            .eq('id', plan.id);
+          if (planErr) {
+            console.warn('[DatabaseEngine] Aviso actualizando plan de financiamiento:', planErr.message);
           }
         }
       }
@@ -4674,21 +4712,7 @@ class DatabaseEngine {
     if (nuevoSaldo === 0 && facturaSegura.estado !== 'pagada') {
       facturaSegura.estado = 'pagada';
       facturaSegura.fecha_pago = fechaPago;
-      const detallesPlan = (facturaSegura.detalles || []).filter(
-        (d) => d.concepto === 'cuota_conexion' || d.concepto === 'perdida_financiada'
-      );
-      for (const det of detallesPlan) {
-        const tipo = det.concepto as 'cuota_conexion' | 'perdida_financiada';
-        const plan = (this.data.planes_financiamiento || []).find(
-          (p) => p.medidor_id === medidor.id && p.tipo === tipo && p.estado === 'activo'
-        );
-        if (plan) {
-          plan.cuotas_pagadas += 1;
-          if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
-            plan.estado = 'completado';
-          }
-        }
-      }
+      this.avanzarCuotasPlanesAlPagarFactura(medidor.id, facturaSegura);
     }
 
     const pago: Pago = {
@@ -6969,6 +6993,200 @@ class DatabaseEngine {
     return nuevo;
   }
 
+  /**
+   * Avanza 1 cuota en los planes de financiamiento incluidos en una factura al confirmarse su pago total.
+   * Soporta 'cuota_conexion', 'perdida_financiada' y cuotas financiadas de 'otros_trabajos'
+   * (excluyendo cargos únicos que poseen cargo_pendiente_id).
+   */
+  private avanzarCuotasPlanesAlPagarFactura(
+    medidorId: string,
+    factura: Factura
+  ): PlanFinanciamiento[] {
+    const actualizados: PlanFinanciamiento[] = [];
+    const planesYaAvanzados = new Set<string>();
+    const detalles = factura.detalles || [];
+
+    for (const det of detalles) {
+      if (det.concepto === 'cuota_conexion' || det.concepto === 'perdida_financiada') {
+        const plan = (this.data.planes_financiamiento || []).find(
+          (p) =>
+            p.medidor_id === medidorId &&
+            p.tipo === det.concepto &&
+            p.estado === 'activo' &&
+            p.cuotas_pagadas < p.cantidad_cuotas &&
+            !planesYaAvanzados.has(p.id)
+        );
+        if (plan) {
+          planesYaAvanzados.add(plan.id);
+          plan.cuotas_pagadas += 1;
+          if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
+            plan.estado = 'completado';
+          }
+          actualizados.push(plan);
+        }
+      } else if (det.concepto === 'otros_trabajos' && !det.cargo_pendiente_id) {
+        const descDetalle = (det.descripcion || '').trim();
+        const tieneMarcaCuota =
+          /\(\s*cuota\s+\d+\s+de\s+\d+\s*\)/i.test(descDetalle) ||
+          descDetalle.startsWith('Trabajo:');
+        if (!tieneMarcaCuota) continue;
+
+        const candidatos = (this.data.planes_financiamiento || []).filter(
+          (p) =>
+            p.medidor_id === medidorId &&
+            p.tipo === 'otros_trabajos' &&
+            p.estado === 'activo' &&
+            p.cuotas_pagadas < p.cantidad_cuotas &&
+            !planesYaAvanzados.has(p.id)
+        );
+        if (candidatos.length === 0) continue;
+
+        const descNorm = descDetalle.toLowerCase();
+        let plan = candidatos.find((p) => {
+          const cuotaEsp = p.cuotas_pagadas + 1;
+          const descBase = (p.descripcion || '').trim() || 'Otros trabajos';
+          const esperada = `trabajo: ${descBase.toLowerCase()} (cuota ${cuotaEsp} de ${p.cantidad_cuotas})`;
+          return descNorm === esperada;
+        });
+
+        if (!plan) {
+          plan =
+            candidatos.find((p) => {
+              const cuotaEsp = p.cuotas_pagadas + 1;
+              return (
+                descNorm.includes(`(cuota ${cuotaEsp} de ${p.cantidad_cuotas})`) &&
+                p.monto_cuota === det.monto
+              );
+            }) || candidatos[0];
+        }
+
+        if (plan) {
+          planesYaAvanzados.add(plan.id);
+          plan.cuotas_pagadas += 1;
+          if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
+            plan.estado = 'completado';
+          }
+          actualizados.push(plan);
+        }
+      }
+    }
+
+    return actualizados;
+  }
+
+  /**
+   * Crea un plan de financiamiento en cuotas para "Otros Trabajos" (tipo = 'otros_trabajos').
+   * Persiste primero en Supabase y solo muta memoria local si el guardado remoto tiene éxito.
+   */
+  public async agregarPlanOtrosTrabajosAsync(
+    params: {
+      medidor_id: string;
+      cliente_id?: string;
+      descripcion: string;
+      monto_total: number;
+      cantidad_cuotas: number;
+      periodo_inicio: string;
+      registrado_por?: string;
+    },
+    options?: { clientOverride?: any }
+  ): Promise<PlanFinanciamiento> {
+    const medidor = this.data.medidores.find((m) => m.id === params.medidor_id);
+    if (!medidor) {
+      throw new Error('Medidor no encontrado para registrar el plan de trabajo en cuotas.');
+    }
+    const clienteIdFinal = params.cliente_id || medidor.cliente_id;
+    const cliente = this.data.clientes.find((c) => c.id === clienteIdFinal);
+    if (!cliente) {
+      throw new Error('Cliente no encontrado para el plan de trabajo en cuotas.');
+    }
+
+    const calculo = calcularPlanOtrosTrabajos({
+      descripcion: params.descripcion,
+      montoTotal: params.monto_total,
+      cantidadCuotas: params.cantidad_cuotas,
+      periodoInicio: params.periodo_inicio,
+    });
+    if (!calculo.valido) {
+      throw new Error(calculo.error || 'Datos inválidos para el plan de cuotas.');
+    }
+
+    const nuevoId = generarUUID();
+    const fechaRegistro = new Date().toISOString();
+    let registradoPorFinal = params.registrado_por || 'admin';
+
+    const sb = options?.clientOverride ?? (isSupabaseConfigured ? supabase : null);
+    if (sb) {
+      const {
+        data: { session },
+      } = await sb.auth.getSession();
+      const registradoPorUuid = this.esUuidValido(params.registrado_por)
+        ? params.registrado_por!
+        : session?.user?.id || null;
+
+      if (!registradoPorUuid) {
+        throw new Error(
+          'No hay una sesión de usuario válida (UUID) para registrar el plan en Supabase.'
+        );
+      }
+      registradoPorFinal = registradoPorUuid;
+
+      const { error } = await sb.from('planes_financiamiento').insert({
+        id: nuevoId,
+        medidor_id: medidor.id,
+        cliente_id: clienteIdFinal,
+        tipo: 'otros_trabajos',
+        descripcion: calculo.descripcion,
+        monto_total: calculo.montoTotal,
+        cantidad_cuotas: calculo.cantidadCuotas,
+        monto_cuota: calculo.montoCuota,
+        periodo_inicio: calculo.periodoInicio,
+        cuotas_pagadas: 0,
+        estado: 'activo',
+        registrado_por: registradoPorUuid,
+        fecha_registro: fechaRegistro,
+        motivo_anulacion: null,
+      });
+
+      if (error) {
+        const msg = error.message || '';
+        if (
+          msg.includes('planes_financiamiento_tipo_check') ||
+          error.code === '23514'
+        ) {
+          throw new Error(
+            'Error al registrar trabajo en cuotas en Supabase: la restricción planes_financiamiento_tipo_check de tu base de datos aún no permite "otros_trabajos". Ejecutá la migración SQL en Supabase Dashboard → SQL Editor.'
+          );
+        }
+        throw new Error(`Error al registrar trabajo en cuotas en Supabase: ${msg}`);
+      }
+    }
+
+    const nuevo: PlanFinanciamiento = {
+      id: nuevoId,
+      medidor_id: medidor.id,
+      cliente_id: clienteIdFinal,
+      tipo: 'otros_trabajos',
+      descripcion: calculo.descripcion,
+      monto_total: calculo.montoTotal,
+      cantidad_cuotas: calculo.cantidadCuotas,
+      monto_cuota: calculo.montoCuota,
+      periodo_inicio: calculo.periodoInicio,
+      cuotas_pagadas: 0,
+      estado: 'activo',
+      registrado_por: registradoPorFinal,
+      fecha_registro: fechaRegistro,
+      motivo_anulacion: null,
+    };
+
+    if (!this.data.planes_financiamiento) {
+      this.data.planes_financiamiento = [];
+    }
+    this.data.planes_financiamiento.push(nuevo);
+    this.saveData(this.data);
+    this.notify();
+    return nuevo;
+  }
+
   public actualizarPlanFinanciamiento(id: string, datos: Partial<PlanFinanciamiento>): PlanFinanciamiento {
     const idx = (this.data.planes_financiamiento || []).findIndex((p) => p.id === id);
     if (idx === -1) throw new Error('Plan de financiamiento no encontrado');
@@ -7026,6 +7244,9 @@ class DatabaseEngine {
     const calculo = calcularPlanCuotaConexion({
       ...datos,
       tipo: planActual.tipo,
+      descripcionPersonalizada:
+        datos.descripcionPersonalizada ??
+        (planActual.tipo === 'otros_trabajos' ? planActual.descripcion : undefined),
     });
     if (!calculo.valido) {
       throw new Error(calculo.error || 'Datos inválidos para actualizar el plan.');
@@ -7142,6 +7363,60 @@ class DatabaseEngine {
     this.saveData(this.data);
     this.notify();
     return anulado;
+  }
+
+  public getPlanesOtrosTrabajosEnriquecidos(params?: {
+    estado?: EstadoCargo | 'todos';
+    periodo?: string | 'todos';
+    search?: string;
+  }): (PlanFinanciamiento & {
+    numeroMedidor: number;
+    medidorDireccion: string;
+    clienteNombre: string;
+    clienteDoc: string;
+    registradoPorNombre: string;
+  })[] {
+    const estado = params?.estado || 'todos';
+    const periodo = params?.periodo || 'todos';
+    const search = (params?.search || '').trim().toLowerCase();
+
+    const clientesMap = new Map<string, Cliente>();
+    for (const c of this.data.clientes) clientesMap.set(c.id, c);
+
+    const medidoresMap = new Map<string, Medidor>();
+    for (const m of this.data.medidores) medidoresMap.set(m.id, m);
+
+    const planes = (this.data.planes_financiamiento || [])
+      .filter((p) => p.tipo === 'otros_trabajos')
+      .map((p) => {
+        const m = medidoresMap.get(p.medidor_id);
+        const cli = clientesMap.get(p.cliente_id) || (m ? clientesMap.get(m.cliente_id) : undefined);
+        return {
+          ...p,
+          numeroMedidor: m?.numero_medidor || 0,
+          medidorDireccion: m?.direccion || '',
+          clienteNombre: cli?.nombre_completo || 'Cliente Desconocido',
+          clienteDoc: cli?.documento || '-',
+          registradoPorNombre: this.resolverNombreUsuario(p.registrado_por),
+        };
+      });
+
+    return planes
+      .filter((p) => {
+        if (estado === 'pendiente' && p.estado !== 'activo') return false;
+        if (estado === 'facturado' && p.estado !== 'completado') return false;
+        if (estado === 'anulado' && p.estado !== 'anulado') return false;
+        if (periodo !== 'todos' && p.periodo_inicio !== periodo) return false;
+        if (search) {
+          const descMatch = (p.descripcion || '').toLowerCase().includes(search);
+          const clienteMatch = p.clienteNombre.toLowerCase().includes(search);
+          const docMatch = p.clienteDoc.toLowerCase().includes(search);
+          const medMatch = String(p.numeroMedidor).includes(search);
+          if (!descMatch && !clienteMatch && !docMatch && !medMatch) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => (b.fecha_registro || '').localeCompare(a.fecha_registro || ''));
   }
 
   public getCargos(params?: {
@@ -7589,7 +7864,7 @@ class DatabaseEngine {
     medidorId?: string;
     clienteId?: string;
     search?: string;
-    tipoFiltro?: 'todos' | 'facturas' | 'personalizados';
+    tipoFiltro?: FiltroTipoPago;
     page?: number;
     limit?: number;
   }): {
@@ -7635,16 +7910,20 @@ class DatabaseEngine {
             ? 'Caja Central'
             : p.cobrador_id.slice(0, 8));
 
-        const descripcionConcepto = esPersonalizado
-          ? (p.concepto_personalizado || 'COBRO PERSONALIZADO').trim().toUpperCase()
-          : factura
-            ? `Factura ${formatearNumeroFactura(factura)} (${factura.periodo_facturado})`
-            : 'Pago de factura';
+        const tipoComprobante = resolverTipoComprobantePago(p);
+        const descripcionConcepto = formatearDescripcionConceptoPago({
+          esPersonalizado,
+          conceptoPersonalizado: p.concepto_personalizado,
+          tipoComprobante,
+          numeroRecibo: p.numero_recibo,
+          periodoFacturado: factura?.periodo_facturado,
+        });
 
         return {
           _index: index,
           item: {
             ...p,
+            tipo_comprobante: tipoComprobante,
             cliente_id: clienteIdRef,
             medidor_id: medidorIdRef,
             cobradorNombre,
@@ -7678,10 +7957,8 @@ class DatabaseEngine {
     if (params?.clienteId) {
       filtrados = filtrados.filter((p) => p.cliente_id === params.clienteId);
     }
-    if (params?.tipoFiltro === 'personalizados') {
-      filtrados = filtrados.filter((p) => p.esPersonalizado);
-    } else if (params?.tipoFiltro === 'facturas') {
-      filtrados = filtrados.filter((p) => !p.esPersonalizado);
+    if (params?.tipoFiltro && params.tipoFiltro !== 'todos') {
+      filtrados = filtrados.filter((p) => coincideFiltroTipoPago(p, params.tipoFiltro));
     }
 
     const search = (params?.search || '').trim().toLowerCase();

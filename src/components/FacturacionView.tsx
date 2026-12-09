@@ -73,7 +73,7 @@ export const FacturacionView: React.FC = () => {
 
   // Filtros del historial de pagos (incluye factura_id = null)
   const [searchPagos, setSearchPagos] = useState<string>('');
-  const [filtroTipoPago, setFiltroTipoPago] = useState<'todos' | 'facturas' | 'personalizados'>('todos');
+  const [filtroTipoPago, setFiltroTipoPago] = useState<'todos' | 'facturas' | 'recibos' | 'personalizados'>('todos');
   const [pagePagos, setPagePagos] = useState<number>(1);
 
   // Toast global del módulo
@@ -273,14 +273,15 @@ export const FacturacionView: React.FC = () => {
                   id="filtro-pagos-tipo"
                   value={filtroTipoPago}
                   onChange={(e) => {
-                    setFiltroTipoPago(e.target.value as 'todos' | 'facturas' | 'personalizados');
+                    setFiltroTipoPago(e.target.value as 'todos' | 'facturas' | 'recibos' | 'personalizados');
                     setPagePagos(1);
                   }}
                   className="w-full min-h-[44px] px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-900 focus:outline-hidden focus:border-emerald-600"
                 >
                   <option value="todos">Todos los pagos</option>
-                  <option value="personalizados">Solo Concepto Personalizado</option>
-                  <option value="facturas">Solo Facturas de Agua</option>
+                  <option value="facturas">Facturas de agua</option>
+                  <option value="recibos">Recibos de agua</option>
+                  <option value="personalizados">Cobros personalizados</option>
                 </select>
               </div>
             </div>

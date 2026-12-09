@@ -73,8 +73,8 @@ serve(async (req) => {
     const pageHeight = doc.internal.pageSize.getHeight();
     const marginLeft = 20;
     const marginRight = 20;
-    const marginTop = 9; // 0.9 cm margen superior para el logo
-    const marginBottom = 11;
+    const marginTop = 4; // Margen superior compacto para balancear con el inferior
+    const marginBottom = 10;
     const contentWidth = pageWidth - marginLeft - marginRight;
     const contentCenterX = marginLeft + contentWidth / 2;
     const maxY = pageHeight - marginBottom;
@@ -87,10 +87,17 @@ serve(async (req) => {
       }
     };
 
-    const logoW = 28;
-    const logoH = Number((logoW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
-    doc.addImage(LOGO_CONTRATO_PNG_DATA_URL, "PNG", contentCenterX - logoW / 2, y, logoW, logoH);
-    y += logoH + 5.5;
+    const logoContratoW = 28;
+    const logoContratoH = Number((logoContratoW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
+    doc.addImage(
+      LOGO_CONTRATO_PNG_DATA_URL,
+      "PNG",
+      contentCenterX - logoContratoW / 2,
+      y,
+      logoContratoW,
+      logoContratoH
+    );
+    y += logoContratoH + 5;
 
     doc.setTextColor(0, 0, 0);
     doc.setFont("helvetica", "bold");
@@ -114,14 +121,18 @@ serve(async (req) => {
       bold?: boolean;
     }
 
+    const bodyFontSize = 10.55;
+    const bodyLineHeightFactor = 1.23;
+
     const escribirParrafoSegmentos = (
       segmentos: SegmentoTexto[],
-      options?: { fontSize?: number; gapAfter?: number; justify?: boolean }
+      options?: { fontSize?: number; gapAfter?: number; justify?: boolean; lineHeightFactor?: number }
     ) => {
-      const fontSize = options?.fontSize ?? 10.4;
-      const gapAfter = options?.gapAfter ?? 2.2;
+      const fontSize = options?.fontSize ?? bodyFontSize;
+      const gapAfter = options?.gapAfter ?? 2.3;
       const justify = options?.justify ?? true;
-      const lineHeight = Number(((fontSize * 1.22 * 25.4) / 72).toFixed(2));
+      const lineHeightFactor = options?.lineHeightFactor ?? bodyLineHeightFactor;
+      const lineHeight = Number(((fontSize * lineHeightFactor * 25.4) / 72).toFixed(2));
 
       doc.setFontSize(fontSize);
       doc.setFont("helvetica", "normal");
@@ -242,13 +253,13 @@ serve(async (req) => {
     segmentosIntro.push({
       text: " convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.",
     });
-    escribirParrafoSegmentos(segmentosIntro, { fontSize: 10.4, gapAfter: 3.4 });
+    escribirParrafoSegmentos(segmentosIntro, { fontSize: bodyFontSize, gapAfter: 3.4 });
 
     asegurarEspacio(7);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(10.8);
+    doc.setFontSize(10.9);
     doc.text("LOS REGLAMENTOS:", marginLeft, y);
-    y += 5.3;
+    y += 5.4;
 
     escribirParrafoSegmentos([
       { text: "1°)", bold: true },
@@ -269,8 +280,8 @@ serve(async (req) => {
     ]);
 
     asegurarEspacio(21);
-    const lineH = Number(((10.4 * 1.22 * 25.4) / 72).toFixed(2));
-    doc.setFontSize(10.4);
+    const lineH = Number(((bodyFontSize * bodyLineHeightFactor * 25.4) / 72).toFixed(2));
+    doc.setFontSize(bodyFontSize);
     doc.setFont("helvetica", "bold");
     doc.text("3°)", marginLeft, y);
     const ancho3 = doc.getTextWidth("3°) ");
@@ -289,7 +300,7 @@ serve(async (req) => {
       doc.text(sub, marginLeft, y);
       y += sub.length * lineH;
     }
-    y += 2.2;
+    y += 2.3;
 
     escribirParrafoSegmentos([
       { text: "4°)", bold: true },
@@ -385,11 +396,11 @@ serve(async (req) => {
         { text: " del " },
         { text: `${ahora.getFullYear()}.`, bold: true },
       ],
-      { fontSize: 10.4, justify: false, gapAfter: 4 }
+      { fontSize: bodyFontSize, justify: false, gapAfter: 3.5 }
     );
 
-    asegurarEspacio(32);
-    const yInicioFirmas = y + 3;
+    asegurarEspacio(35);
+    const yInicioFirmas = y + 2.5;
     const anchoLinea = 55;
     const xCentroIzq = marginLeft + anchoLinea / 2;
     const xCentroMedio = contentCenterX;
@@ -401,15 +412,13 @@ serve(async (req) => {
     doc.text("Sello:", xCentroMedio, yInicioFirmas, { align: "center" });
     doc.text("Firma:", xCentroDer, yInicioFirmas, { align: "center" });
 
-    const selloW = 24;
-    const selloH = Number((selloW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
     doc.addImage(
       LOGO_CONTRATO_PNG_DATA_URL,
       "PNG",
-      xCentroMedio - selloW / 2,
-      yInicioFirmas + 3,
-      selloW,
-      selloH
+      xCentroMedio - logoContratoW / 2,
+      yInicioFirmas + 2.8,
+      logoContratoW,
+      logoContratoH
     );
 
     doc.setFont("helvetica", "normal");
@@ -417,11 +426,11 @@ serve(async (req) => {
     doc.text("Administración de Aguatería", xCentroIzq, yInicioFirmas + 4.6, { align: "center" });
     doc.text("Usuario – Propietario de Predio", xCentroDer, yInicioFirmas + 4.6, { align: "center" });
 
-    const yLinea = y + 25.5;
+    const yLinea = y + 28.5;
     doc.setLineWidth(0.35);
     doc.line(marginLeft, yLinea, marginLeft + anchoLinea, yLinea);
     doc.line(pageWidth - marginRight - anchoLinea, yLinea, pageWidth - marginRight, yLinea);
-    doc.text("C.I.P. N° 1.977.724", xCentroIzq, yLinea + 4.5, { align: "center" });
+    doc.text("C.I.P. N° 1.977.724", xCentroIzq, yLinea + 4.4, { align: "center" });
 
     const prefijoCip = "C.I.P. N°";
     doc.setFont("helvetica", "normal");
@@ -431,9 +440,9 @@ serve(async (req) => {
     const anchoDocUsuario = doc.getTextWidth(documentoCliente);
     const xCipUsuario = xCentroDer - (anchoPrefijoCip + espacioCip + anchoDocUsuario) / 2;
     doc.setFont("helvetica", "normal");
-    doc.text(prefijoCip, xCipUsuario, yLinea + 4.5);
+    doc.text(prefijoCip, xCipUsuario, yLinea + 4.4);
     doc.setFont("helvetica", "bold");
-    doc.text(documentoCliente, xCipUsuario + anchoPrefijoCip + espacioCip, yLinea + 4.5);
+    doc.text(documentoCliente, xCipUsuario + anchoPrefijoCip + espacioCip, yLinea + 4.4);
 
     const pdfBuffer = doc.output("arraybuffer");
     return new Response(pdfBuffer, {

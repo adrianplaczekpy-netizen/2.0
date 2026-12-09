@@ -560,7 +560,8 @@ export interface PlanCuotaConexionInput {
   anticipo?: number | string;
   cantidadCuotas: number | string;
   periodoInicio: string;
-  tipo?: 'cuota_conexion' | 'perdida_financiada';
+  tipo?: 'cuota_conexion' | 'perdida_financiada' | 'otros_trabajos';
+  descripcionPersonalizada?: string | null;
 }
 
 export interface PlanCuotaConexionCalculo {
@@ -691,9 +692,16 @@ export function calcularPlanCuotaConexion(
   }
 
   const etiquetaTipo =
-    input.tipo === 'perdida_financiada' ? 'Pérdida financiada' : 'Cuota de conexión';
+    input.tipo === 'perdida_financiada'
+      ? 'Pérdida financiada'
+      : input.tipo === 'otros_trabajos'
+      ? 'Otros trabajos'
+      : 'Cuota de conexión';
+  const descPersonalizada = (input.descripcionPersonalizada || '').trim();
   const descripcion =
-    anticipo > 0
+    input.tipo === 'otros_trabajos' && descPersonalizada
+      ? descPersonalizada
+      : anticipo > 0
       ? `${etiquetaTipo} (Total: ${montoTotal.toLocaleString('es-PY')} Gs. • Anticipo: ${anticipo.toLocaleString('es-PY')} Gs. • Financiado: ${saldoFinanciado.toLocaleString('es-PY')} Gs.)`
       : `Plan de ${etiquetaTipo.toLowerCase()} (${cantidadCuotas} cuota${cantidadCuotas > 1 ? 's' : ''})`;
 
@@ -706,6 +714,108 @@ export function calcularPlanCuotaConexion(
     montoCuota,
     periodoInicio,
     descripcion,
+  };
+}
+
+export interface PlanOtrosTrabajosInput {
+  descripcion: string;
+  montoTotal: number | string;
+  cantidadCuotas: number | string;
+  periodoInicio: string;
+}
+
+export interface PlanOtrosTrabajosCalculo {
+  valido: boolean;
+  descripcion: string;
+  montoTotal: number;
+  cantidadCuotas: number;
+  montoCuota: number;
+  periodoInicio: string;
+  error?: string;
+}
+
+/**
+ * Valida y calcula automáticamente el valor de cada cuota para un trabajo financiado ("Pago en Cuotas").
+ */
+export function calcularPlanOtrosTrabajos(
+  input: PlanOtrosTrabajosInput
+): PlanOtrosTrabajosCalculo {
+  const descripcion = String(input.descripcion ?? '').trim();
+  const montoTotalRaw = Number(String(input.montoTotal ?? '').trim());
+  const cuotasRaw = Number(String(input.cantidadCuotas ?? '').trim());
+  const periodoInicio = String(input.periodoInicio ?? '').trim();
+
+  const montoTotal = Number.isFinite(montoTotalRaw) ? Math.round(montoTotalRaw) : 0;
+  const cantidadCuotas = Number.isFinite(cuotasRaw) ? cuotasRaw : 0;
+
+  if (descripcion.length < 3) {
+    return {
+      valido: false,
+      descripcion,
+      montoTotal: montoTotal > 0 ? montoTotal : 0,
+      cantidadCuotas: Number.isInteger(cantidadCuotas) && cantidadCuotas > 0 ? cantidadCuotas : 0,
+      montoCuota: 0,
+      periodoInicio,
+      error: 'Ingresá una descripción del trabajo (mínimo 3 caracteres).',
+    };
+  }
+
+  if (!Number.isFinite(montoTotalRaw) || montoTotal <= 0) {
+    return {
+      valido: false,
+      descripcion,
+      montoTotal: 0,
+      cantidadCuotas: Number.isInteger(cantidadCuotas) && cantidadCuotas > 0 ? cantidadCuotas : 0,
+      montoCuota: 0,
+      periodoInicio,
+      error: 'El monto total del trabajo debe ser un valor válido mayor a 0 Gs.',
+    };
+  }
+
+  if (!Number.isInteger(cantidadCuotas) || cantidadCuotas < 1) {
+    return {
+      valido: false,
+      descripcion,
+      montoTotal,
+      cantidadCuotas: 0,
+      montoCuota: 0,
+      periodoInicio,
+      error: 'La cantidad de cuotas debe ser un número entero mayor o igual a 1.',
+    };
+  }
+
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodoInicio)) {
+    return {
+      valido: false,
+      descripcion,
+      montoTotal,
+      cantidadCuotas,
+      montoCuota: Math.round(montoTotal / cantidadCuotas),
+      periodoInicio,
+      error: 'Seleccioná un mes y año de inicio válido (YYYY-MM).',
+    };
+  }
+
+  const montoCuota = Math.round(montoTotal / cantidadCuotas);
+  if (montoCuota <= 0) {
+    return {
+      valido: false,
+      descripcion,
+      montoTotal,
+      cantidadCuotas,
+      montoCuota: 0,
+      periodoInicio,
+      error: 'El valor calculado de cada cuota debe ser mayor a 0 Gs.',
+    };
+  }
+
+  return {
+    valido: true,
+    descripcion,
+    montoTotal,
+    cantidadCuotas,
+    montoCuota,
+    periodoInicio,
   };
 }
 
@@ -733,6 +843,76 @@ export function extraerAnticipoDePlan(plan: {
   return 0;
 }
 
+export type FiltroTipoPago = 'todos' | 'facturas' | 'recibos' | 'personalizados';
 
+/**
+ * Resuelve el tipo de comprobante de un pago ('factura_legal' o 'recibo_sin_valor_fiscal'),
+ * usando el campo explícito y, si faltara en datos antiguos, inferencia por formato de numeración.
+ */
+export function resolverTipoComprobantePago(pago: {
+  tipo_comprobante?: TipoComprobantePago;
+  numero_recibo?: string | null;
+}): TipoComprobantePago {
+  if (
+    pago.tipo_comprobante === 'recibo_sin_valor_fiscal' ||
+    pago.tipo_comprobante === 'factura_legal'
+  ) {
+    return pago.tipo_comprobante;
+  }
+  return /^001-002-\d{4}$/.test(String(pago.numero_recibo || '').trim())
+    ? 'recibo_sin_valor_fiscal'
+    : 'factura_legal';
+}
 
+/**
+ * Construye la descripción/concepto visible en Historial de Pagos:
+ * - Personalizado: mantiene el concepto personalizado en mayúsculas (o 'COBRO PERSONALIZADO').
+ * - Recibo sin valor fiscal: "Recibo de agua ([periodo])".
+ * - Factura legal: "Factura de agua ([periodo])".
+ */
+export function formatearDescripcionConceptoPago(params: {
+  esPersonalizado: boolean;
+  conceptoPersonalizado?: string | null;
+  tipoComprobante?: TipoComprobantePago;
+  numeroRecibo?: string | null;
+  periodoFacturado?: string | null;
+}): string {
+  if (params.esPersonalizado) {
+    return (params.conceptoPersonalizado || 'COBRO PERSONALIZADO').trim().toUpperCase();
+  }
+  const tipoComprobante = resolverTipoComprobantePago({
+    tipo_comprobante: params.tipoComprobante,
+    numero_recibo: params.numeroRecibo,
+  });
+  const periodo = (params.periodoFacturado || '').trim();
+  if (tipoComprobante === 'recibo_sin_valor_fiscal') {
+    return periodo ? `Recibo de agua (${periodo})` : 'Recibo de agua';
+  }
+  return periodo ? `Factura de agua (${periodo})` : 'Factura de agua';
+}
 
+/**
+ * Evalúa si un pago coincide con el filtro de tipo de cobro del historial.
+ */
+export function coincideFiltroTipoPago(
+  pago: {
+    esPersonalizado: boolean;
+    tipo_comprobante?: TipoComprobantePago;
+    numero_recibo?: string | null;
+  },
+  tipoFiltro?: FiltroTipoPago
+): boolean {
+  if (!tipoFiltro || tipoFiltro === 'todos') return true;
+  if (tipoFiltro === 'personalizados') return pago.esPersonalizado;
+  const tipoComprobante = resolverTipoComprobantePago({
+    tipo_comprobante: pago.tipo_comprobante,
+    numero_recibo: pago.numero_recibo,
+  });
+  if (tipoFiltro === 'recibos') {
+    return !pago.esPersonalizado && tipoComprobante === 'recibo_sin_valor_fiscal';
+  }
+  if (tipoFiltro === 'facturas') {
+    return !pago.esPersonalizado && tipoComprobante !== 'recibo_sin_valor_fiscal';
+  }
+  return true;
+}

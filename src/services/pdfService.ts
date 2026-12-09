@@ -113,7 +113,11 @@ export function limpiarDescripcionConceptoPDF(
   texto: string,
   concepto?: string
 ): string {
-  if (concepto === 'cuota_conexion' || concepto === 'perdida_financiada') {
+  if (
+    concepto === 'cuota_conexion' ||
+    concepto === 'perdida_financiada' ||
+    (concepto === 'otros_trabajos' && /\(\s*cuota\s+\d+\s+de\s+\d+\s*\)/i.test(texto || ''))
+  ) {
     return (texto || '')
       .replace(/\(\s*cuota\s+(\d+\s+de\s+\d+)\s*\)/gi, '($1)')
       .replace(/\s{2,}/g, ' ')
@@ -598,8 +602,8 @@ export interface GenerarContratoPDFParams {
 
 /**
  * Genera el documento PDF de CONTRATO PRIVADO en formato Oficio (8.5 x 13 pulgadas = 215.9 x 330.2 mm)
- * - Logo exclusivo: src/assets/icono_contrato.png arriba (28 mm) y también como sello bajo "Sello:" (24 mm)
- * - Márgenes: superior 9 mm (0.9 cm), laterales estándar 20 mm, inferior <= 2.5 cm (límite 11 mm)
+ * - Logo exclusivo: src/assets/icono_contrato.png arriba (28 mm) y también como sello bajo "Sello:" con el mismo tamaño (28 mm)
+ * - Márgenes: superior compacto (4 mm), laterales estándar 20 mm, inferior compacto (~14-18 mm)
  * - Todo el contrato (reglamentos 1° a 16°, fecha, sello y firmas) integrado en 1 sola hoja Oficio aprovechando el espacio vertical
  * - Todos los datos dinámicos (incluyendo el C.I.P. del usuario en la firma) en negrita
  */
@@ -619,8 +623,8 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   const pageHeight = doc.internal.pageSize.getHeight();
   const marginLeft = 20;
   const marginRight = 20;
-  const marginTop = 9; // 0.9 cm margen superior para el logo
-  const marginBottom = 11;
+  const marginTop = 4; // Margen superior compacto para balancear con el inferior
+  const marginBottom = 10;
   const contentWidth = pageWidth - marginLeft - marginRight;
   const contentCenterX = marginLeft + contentWidth / 2;
   const maxY = pageHeight - marginBottom;
@@ -633,12 +637,14 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
     }
   };
 
+  // Tamaño unificado para el logo superior y el sello inferior (idénticos)
+  const logoContratoW = 28;
+  const logoContratoH = Number((logoContratoW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
+
   // 1. Logo exclusivo del contrato (icono_contrato.png), centrado (28 mm)
-  const logoW = 28;
-  const logoH = Number((logoW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
-  const logoX = contentCenterX - logoW / 2;
-  doc.addImage(LOGO_CONTRATO_PNG_DATA_URL, 'PNG', logoX, y, logoW, logoH);
-  y += logoH + 5.5;
+  const logoX = contentCenterX - logoContratoW / 2;
+  doc.addImage(LOGO_CONTRATO_PNG_DATA_URL, 'PNG', logoX, y, logoContratoW, logoContratoH);
+  y += logoContratoH + 5;
 
   // 2. Título y subtítulo centrados
   doc.setTextColor(0, 0, 0);
@@ -676,6 +682,9 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
     width: number;
   }
 
+  const bodyFontSize = 10.55;
+  const bodyLineHeightFactor = 1.23;
+
   const escribirParrafoSegmentos = (
     segmentos: SegmentoTexto[],
     options?: {
@@ -685,10 +694,10 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
       lineHeightFactor?: number;
     }
   ) => {
-    const fontSize = options?.fontSize ?? 10.4;
-    const gapAfter = options?.gapAfter ?? 2.2;
+    const fontSize = options?.fontSize ?? bodyFontSize;
+    const gapAfter = options?.gapAfter ?? 2.3;
     const justify = options?.justify ?? true;
-    const lineHeightFactor = options?.lineHeightFactor ?? 1.22;
+    const lineHeightFactor = options?.lineHeightFactor ?? bodyLineHeightFactor;
     const lineHeight = Number(((fontSize * lineHeightFactor * 25.4) / 72).toFixed(2));
 
     doc.setFontSize(fontSize);
@@ -818,14 +827,14 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
     text: ' convienen en celebrar el presente contrato a efecto de contraer responsabilidades civiles.',
   });
 
-  escribirParrafoSegmentos(segmentosIntro, { fontSize: 10.4, gapAfter: 3.4 });
+  escribirParrafoSegmentos(segmentosIntro, { fontSize: bodyFontSize, gapAfter: 3.4 });
 
   // 4. Los Reglamentos (texto fijo exacto + negritas en números y datos dinámicos)
   asegurarEspacio(7);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.8);
+  doc.setFontSize(10.9);
   doc.text('LOS REGLAMENTOS:', marginLeft, y);
-  y += 5.3;
+  y += 5.4;
 
   const montoMinimoTxt = fmtMonto(tarifas.monto_minimo_consumo);
   const consumoMinimoM3 = Math.round(Number(tarifas.consumo_minimo_m3) || 0);
@@ -854,8 +863,8 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
 
   // 3°) LAS TARIFAS con saltos de línea respetados y líneas en negrita con puntos guía
   asegurarEspacio(21);
-  const lineH = Number(((10.4 * 1.22 * 25.4) / 72).toFixed(2));
-  doc.setFontSize(10.4);
+  const lineH = Number(((bodyFontSize * bodyLineHeightFactor * 25.4) / 72).toFixed(2));
+  doc.setFontSize(bodyFontSize);
   doc.setFont('helvetica', 'bold');
   doc.text('3°)', marginLeft, y);
   const ancho3 = doc.getTextWidth('3°) ');
@@ -875,7 +884,7 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
     doc.text(subLines, marginLeft, y);
     y += subLines.length * lineH;
   }
-  y += 2.2;
+  y += 2.3;
 
   escribirParrafoSegmentos([
     { text: '4°)', bold: true },
@@ -1000,12 +1009,12 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
       { text: ' del ' },
       { text: `${anioActual}.`, bold: true },
     ],
-    { fontSize: 10.4, justify: false, gapAfter: 4 }
+    { fontSize: bodyFontSize, justify: false, gapAfter: 3.5 }
   );
 
-  // 6. Bloque de firmas y sello integrado en la misma hoja (con el sello oficial debajo de "Sello:")
-  asegurarEspacio(32);
-  const yInicioFirmas = y + 3;
+  // 6. Bloque de firmas y sello integrado en la misma hoja (sello exactamente del mismo tamaño que el logo superior)
+  asegurarEspacio(35);
+  const yInicioFirmas = y + 2.5;
   const anchoLineaFirma = 55;
   const xCentroIzq = marginLeft + anchoLineaFirma / 2;
   const xCentroMedio = contentCenterX;
@@ -1017,16 +1026,14 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   doc.text('Sello:', xCentroMedio, yInicioFirmas, { align: 'center' });
   doc.text('Firma:', xCentroDer, yInicioFirmas, { align: 'center' });
 
-  // Sello circular de la aguatería debajo de "Sello:"
-  const selloW = 24;
-  const selloH = Number((selloW / LOGO_CONTRATO_ASPECT_RATIO).toFixed(2));
+  // Sello circular de la aguatería debajo de "Sello:" con el mismo tamaño que arriba
   doc.addImage(
     LOGO_CONTRATO_PNG_DATA_URL,
     'PNG',
-    xCentroMedio - selloW / 2,
-    yInicioFirmas + 3,
-    selloW,
-    selloH
+    xCentroMedio - logoContratoW / 2,
+    yInicioFirmas + 2.8,
+    logoContratoW,
+    logoContratoH
   );
 
   doc.setFont('helvetica', 'normal');
@@ -1034,7 +1041,7 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   doc.text('Administración de Aguatería', xCentroIzq, yInicioFirmas + 4.6, { align: 'center' });
   doc.text('Usuario – Propietario de Predio', xCentroDer, yInicioFirmas + 4.6, { align: 'center' });
 
-  const yLineaFirma = y + 25.5;
+  const yLineaFirma = y + 28.5;
   doc.setLineWidth(0.35);
   doc.line(marginLeft, yLineaFirma, marginLeft + anchoLineaFirma, yLineaFirma);
   doc.line(
@@ -1046,7 +1053,7 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.4);
-  doc.text('C.I.P. N° 1.977.724', xCentroIzq, yLineaFirma + 4.5, { align: 'center' });
+  doc.text('C.I.P. N° 1.977.724', xCentroIzq, yLineaFirma + 4.4, { align: 'center' });
 
   // C.I.P. del usuario con número dinámico en negrita y espaciado limpio
   const prefijoCip = 'C.I.P. N°';
@@ -1057,9 +1064,9 @@ export function generarContratoPDF(params: GenerarContratoPDFParams): jsPDF {
   const anchoDocUsuario = doc.getTextWidth(documentoCliente);
   const xCipUsuario = xCentroDer - (anchoPrefijoCip + espacioCip + anchoDocUsuario) / 2;
   doc.setFont('helvetica', 'normal');
-  doc.text(prefijoCip, xCipUsuario, yLineaFirma + 4.5);
+  doc.text(prefijoCip, xCipUsuario, yLineaFirma + 4.4);
   doc.setFont('helvetica', 'bold');
-  doc.text(documentoCliente, xCipUsuario + anchoPrefijoCip + espacioCip, yLineaFirma + 4.5);
+  doc.text(documentoCliente, xCipUsuario + anchoPrefijoCip + espacioCip, yLineaFirma + 4.4);
 
   return doc;
 }

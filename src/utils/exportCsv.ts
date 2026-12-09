@@ -18,8 +18,10 @@ export function exportarLecturasCSV(
     estado: string;
     factura_estado?: string | null;
     registrado_por: string;
+    registrado_por_nombre?: string | null;
     observaciones?: string | null;
     editado_por?: string | null;
+    editado_por_nombre?: string | null;
     fecha_edicion?: string | null;
     motivo_edicion?: string | null;
   }>,
@@ -58,9 +60,9 @@ export function exportarLecturasCSV(
     l.consumo_m3,
     `"${l.estado}"`,
     `"${l.factura_estado || 'Sin factura'}"`,
-    `"${(l.registrado_por || '').replace(/"/g, '""')}"`,
+    `"${((l.registrado_por_nombre || l.registrado_por) || '').replace(/"/g, '""')}"`,
     `"${(l.observaciones || '').replace(/"/g, '""')}"`,
-    `"${(l.editado_por || '').replace(/"/g, '""')}"`,
+    `"${((l.editado_por_nombre || l.editado_por) || '').replace(/"/g, '""')}"`,
     `"${l.fecha_edicion || ''}"`,
     `"${(l.motivo_edicion || '').replace(/"/g, '""')}"`,
   ]);

@@ -393,6 +393,33 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
     });
   }
 
+  // Planes de financiamiento activos de 'otros_trabajos' con periodo_inicio <= periodo actual
+  // NO incrementar cuotas_pagadas todavía (se hace al pagar la factura)
+  const planesOtrosTrabajos = (params.planesFinanciamiento || []).filter(
+    (p) =>
+      p.medidor_id === params.medidor.id &&
+      p.tipo === 'otros_trabajos' &&
+      p.estado === 'activo' &&
+      p.periodo_inicio <= params.periodo &&
+      p.cuotas_pagadas < p.cantidad_cuotas &&
+      p.monto_cuota > 0
+  );
+
+  for (const planTrabajo of planesOtrosTrabajos) {
+    montoOtrosTrabajos += planTrabajo.monto_cuota;
+    const cuotaX = planTrabajo.cuotas_pagadas + 1;
+    const totalY = planTrabajo.cantidad_cuotas;
+    const descripcionBase = (planTrabajo.descripcion || '').trim() || 'Otros trabajos';
+
+    detalles.push({
+      id: generarUUID(),
+      factura_id: facturaId,
+      concepto: 'otros_trabajos',
+      descripcion: `Trabajo: ${descripcionBase} (Cuota ${cuotaX} de ${totalY})`,
+      monto: planTrabajo.monto_cuota,
+    });
+  }
+
   // -------------------------------------------------------------------------
   // e) Cuota de conexión
   // Buscar planes activos con tipo = 'cuota_conexion' y periodo_inicio <= periodo actual

@@ -242,7 +242,7 @@ export interface ResumenMedidor {
   esTerceraBoleta: boolean;
 }
 
-export type TipoPlanFinanciamiento = 'cuota_conexion' | 'perdida_financiada';
+export type TipoPlanFinanciamiento = 'cuota_conexion' | 'perdida_financiada' | 'otros_trabajos';
 export type EstadoPlanFinanciamiento = 'activo' | 'completado' | 'anulado';
 
 export interface PlanFinanciamiento {

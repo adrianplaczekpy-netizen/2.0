@@ -933,6 +933,10 @@ export const CajaCobranzasView: React.FC = () => {
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold uppercase">
                                 Concepto Personalizado
                               </span>
+                            ) : p.tipo_comprobante === 'recibo_sin_valor_fiscal' ? (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold uppercase">
+                                Recibo de Agua
+                              </span>
                             ) : (
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold uppercase">
                                 Factura de Agua

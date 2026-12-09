@@ -8,11 +8,15 @@ import assert from 'node:assert/strict';
 import { db } from './database';
 import {
   clearLecturasOfflineQueue,
+  extraerPeriodosLecturasOrdenados,
+  formatearPeriodoLabel,
   getDeleteMotivoFieldConfig,
   getLecturasOfflineQueue,
   resolveOfflineStatusUi,
   StorageLike,
 } from './lecturasOfflineQueue';
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AuthProvider } from '../context/AuthContext';
@@ -1092,6 +1096,175 @@ test('15. Si el input nativo de cámara falla al abrir, retorna el mensaje claro
   const nullRes = triggerNativeCameraInput(null);
   assert.equal(nullRes.ok, false);
   assert.equal(nullRes.errorMessage, CAMERA_OPEN_ERROR_MESSAGE);
+});
+
+test('16. getLecturas y getLectoresOpciones resuelven nombres reales vía resolverNombreUsuario y nunca exponen UUID crudo', async () => {
+  db.clearData();
+  const UUID_ELIMINADO = '99999999-8888-4777-8666-555555555555';
+  const UUID_SESION_SIN_TABLA = 'aaaaaaaa-1111-4222-8333-444444444444';
+
+  const mock = createStatefulSupabaseMock({
+    sessionUser: {
+      id: UUID_SESION_SIN_TABLA,
+      email: 'operador@aguasanjacinto.py',
+      user_metadata: { nombre_completo: 'Operador Sesión' },
+    } as any,
+  });
+
+  mock.tables.lecturas.push(
+    {
+      id: 'cccccccc-1111-4111-8111-111111111111',
+      medidor_id: MEDIDOR_ID,
+      periodo: '2026-10',
+      fecha_lectura: '2026-10-28',
+      lectura_anterior: 100,
+      lectura_actual: 112,
+      consumo_m3: 12,
+      foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+      observaciones: null,
+      foto_observacion_url: null,
+      estado: 'confirmada',
+      registrado_por: LECTOR_USER_ID,
+      editado_por: ADMIN_USER_ID,
+      fecha_registro: '2026-10-28T10:00:00Z',
+    },
+    {
+      id: 'cccccccc-2222-4222-8222-222222222222',
+      medidor_id: MEDIDOR_ID,
+      periodo: '2026-11',
+      fecha_lectura: '2026-11-28',
+      lectura_anterior: 112,
+      lectura_actual: 125,
+      consumo_m3: 13,
+      foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+      observaciones: null,
+      foto_observacion_url: null,
+      estado: 'confirmada',
+      registrado_por: UUID_ELIMINADO,
+      editado_por: null,
+      fecha_registro: '2026-11-28T10:00:00Z',
+    },
+    {
+      id: 'cccccccc-3333-4333-8333-333333333333',
+      medidor_id: MEDIDOR_ID,
+      periodo: '2026-12',
+      fecha_lectura: '2026-12-05',
+      lectura_anterior: 125,
+      lectura_actual: 131,
+      consumo_m3: 6,
+      foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+      observaciones: null,
+      foto_observacion_url: null,
+      estado: 'confirmada',
+      registrado_por: UUID_SESION_SIN_TABLA,
+      editado_por: null,
+      fecha_registro: '2026-12-05T10:00:00Z',
+    }
+  );
+
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const res = db.getLecturas({});
+  assert.equal(res.total, 3);
+  // Ordenados de período más reciente a más antiguo
+  assert.deepEqual(
+    res.lecturas.map((l) => l.periodo),
+    ['2026-12', '2026-11', '2026-10']
+  );
+
+  // Sesión sin fila en usuarios -> nombre desde metadata de sesión
+  assert.equal(res.lecturas[0].registrado_por_nombre, 'Operador Sesión');
+  // UUID inexistente -> texto legible "Usuario eliminado (...)", nunca UUID completo
+  assert.equal(res.lecturas[1].registrado_por_nombre, 'Usuario eliminado (99999999)');
+  assert.equal(UUID_REGEX.test(res.lecturas[1].registrado_por_nombre || ''), false);
+  // Usuario existente en public.usuarios -> nombre_completo
+  assert.equal(res.lecturas[2].registrado_por_nombre, 'Lector de Campo');
+  assert.equal(res.lecturas[2].editado_por_nombre, 'Administrador Principal');
+
+  // Opciones de filtro de lectores muestran nombres legibles, nunca UUID crudo
+  const opciones = db.getLectoresOpciones();
+  assert.equal(opciones.length, 3);
+  for (const op of opciones) {
+    assert.equal(UUID_REGEX.test(op.nombre), false);
+  }
+  assert.ok(opciones.some((o) => o.id === LECTOR_USER_ID && o.nombre === 'Lector de Campo'));
+  assert.ok(opciones.some((o) => o.id === UUID_SESION_SIN_TABLA && o.nombre === 'Operador Sesión'));
+
+  // Filtrar por UUID o por nombre resuelto funciona
+  assert.equal(db.getLecturas({ lector: LECTOR_USER_ID }).total, 1);
+  assert.equal(db.getLecturas({ lector: 'Lector de Campo' }).total, 1);
+});
+
+test('17. Períodos de historial son dinámicos ordenados descendentemente y sin opciones fijas obsoletas en LecturasMobileView', async () => {
+  const periodosOrdenados = extraerPeriodosLecturasOrdenados([
+    { periodo: '2025-03' },
+    { periodo: '2026-11' },
+    { periodo: '2026-10' },
+    { periodo: '2026-11' },
+    { periodo: '' },
+  ]);
+  assert.deepEqual(periodosOrdenados, ['2026-11', '2026-10', '2025-03']);
+  assert.equal(formatearPeriodoLabel('2026-11'), '2026-11 (Noviembre)');
+  assert.equal(formatearPeriodoLabel('2026-12'), '2026-12 (Diciembre)');
+
+  // Verificar que loadFromSupabase solicita lecturas ordenadas por periodo DESC
+  const orderCalls: Array<{ table: string; col: string; ascending: boolean }> = [];
+  const mock = createStatefulSupabaseMock();
+  const baseFrom = mock.client.from.bind(mock.client);
+  mock.client.from = (tableName: string) => {
+    const b = baseFrom(tableName);
+    const origOrder = b.order.bind(b);
+    b.order = (col: string, opts?: { ascending?: boolean }) => {
+      orderCalls.push({ table: tableName, col, ascending: opts?.ascending ?? true });
+      return origOrder(col, opts);
+    };
+    return b;
+  };
+  mock.tables.lecturas.push(
+    {
+      id: 'dddddddd-1111-4111-8111-111111111111',
+      medidor_id: MEDIDOR_ID,
+      periodo: '2026-10',
+      fecha_lectura: '2026-10-25',
+      lectura_anterior: 0,
+      lectura_actual: 10,
+      consumo_m3: 10,
+      foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+      estado: 'confirmada',
+      registrado_por: LECTOR_USER_ID,
+      fecha_registro: '2026-10-25T10:00:00Z',
+    },
+    {
+      id: 'dddddddd-2222-4222-8222-222222222222',
+      medidor_id: MEDIDOR_ID,
+      periodo: '2026-11',
+      fecha_lectura: '2026-11-25',
+      lectura_anterior: 10,
+      lectura_actual: 20,
+      consumo_m3: 10,
+      foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+      estado: 'confirmada',
+      registrado_por: LECTOR_USER_ID,
+      fecha_registro: '2026-11-25T10:00:00Z',
+    }
+  );
+
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  assert.ok(
+    orderCalls.some(
+      (c) => c.table === 'lecturas' && c.col === 'periodo' && c.ascending === false
+    ),
+    'loadFromSupabase debe ordenar lecturas por periodo DESC'
+  );
+  assert.deepEqual(db.getPeriodosLecturas(), ['2026-11', '2026-10']);
+
+  // Verificar que LecturasMobileView.tsx no contiene períodos hardcodeados antiguos
+  const viewPath = path.resolve(process.cwd(), 'src/components/LecturasMobileView.tsx');
+  const viewSource = fs.readFileSync(viewPath, 'utf8');
+  assert.equal(viewSource.includes('<option value="2025-03">'), false);
+  assert.equal(viewSource.includes('<option value="2024-12">'), false);
+  assert.match(viewSource, /periodosDisponibles\.map/);
+  assert.match(viewSource, /listaLectoresOpciones\.map/);
 });
 
 

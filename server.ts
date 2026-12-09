@@ -5,22 +5,34 @@
 
 import express from 'express';
 import path from 'path';
-import { db } from './src/services/database.js';
-import {
-  generarBoletaPDF,
-  generarContratoPDF,
-  sanitizarNombreArchivoPdf,
-} from './src/services/pdfService.js';
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const disableHmr = process.env.DISABLE_HMR === 'true';
 
 app.use(express.json({ limit: '15mb' }));
 
+let dbModulePromise: Promise<typeof import('./src/services/database.js')> | null = null;
+function getDbModule() {
+  if (!dbModulePromise) {
+    dbModulePromise = import('./src/services/database.js');
+  }
+  return dbModulePromise;
+}
+
+let pdfModulePromise: Promise<typeof import('./src/services/pdfService.js')> | null = null;
+function getPdfModule() {
+  if (!pdfModulePromise) {
+    pdfModulePromise = import('./src/services/pdfService.js');
+  }
+  return pdfModulePromise;
+}
+
 // Sincronización de estado desde el frontend (opcional pero asegura paridad total con localStorage)
-app.post('/api/sync-db', (req, res) => {
+app.post('/api/sync-db', async (req, res) => {
   try {
     if (req.body && typeof req.body === 'object') {
+      const { db } = await getDbModule();
       db.importFullData(req.body);
       return res.json({
         success: true,
@@ -36,12 +48,17 @@ app.post('/api/sync-db', (req, res) => {
 });
 
 // Endpoint Server-Side: GET /facturas/:id/pdf (y /api/facturas/:id/pdf)
-const handleFacturaPdf = (req: express.Request, res: express.Response) => {
+const handleFacturaPdf = async (req: express.Request, res: express.Response) => {
   try {
     const { id } = req.params;
     if (!id) {
       return res.status(400).json({ error: 'ID de factura requerido' });
     }
+
+    const [{ db }, { generarBoletaPDF, sanitizarNombreArchivoPdf }] = await Promise.all([
+      getDbModule(),
+      getPdfModule(),
+    ]);
 
     const data = db.getFacturaPorId(id);
     if (!data) {
@@ -74,13 +91,18 @@ app.get('/facturas/:id/pdf', handleFacturaPdf);
 app.get('/api/facturas/:id/pdf', handleFacturaPdf);
 
 // Endpoint Server-Side: GET /clientes/:id/contrato/pdf (y /api/clientes/:id/contrato/pdf)
-const handleContratoPdf = (req: express.Request, res: express.Response) => {
+const handleContratoPdf = async (req: express.Request, res: express.Response) => {
   try {
     const { id } = req.params;
     const medidorId = typeof req.query.medidorId === 'string' ? req.query.medidorId : undefined;
     if (!id) {
       return res.status(400).json({ error: 'ID de cliente requerido' });
     }
+
+    const [{ db }, { generarContratoPDF, sanitizarNombreArchivoPdf }] = await Promise.all([
+      getDbModule(),
+      getPdfModule(),
+    ]);
 
     const data = db.getClienteContratoParaPdf(id, medidorId);
     if (!data) {
@@ -109,32 +131,52 @@ const handleContratoPdf = (req: express.Request, res: express.Response) => {
 app.get('/clientes/:id/contrato/pdf', handleContratoPdf);
 app.get('/api/clientes/:id/contrato/pdf', handleContratoPdf);
 
-// Health check
+// Health check inmediato sin bloquear en inicialización pesada
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
-    totalFacturas: db.getFullData().facturas.length,
     timestamp: new Date().toISOString(),
   });
 });
 
 async function startServer() {
+  let viteMiddleware: any = null;
+  let viteReadyPromise: Promise<void> | null = null;
+
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static('dist'));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve('dist/index.html'));
     });
   } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
-        watch: process.env.DISABLE_HMR === 'true' ? null : {},
-      },
-      appType: 'spa',
+    viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: !disableHmr,
+          ws: disableHmr ? false : undefined,
+          watch: disableHmr ? null : {},
+        },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    })();
+
+    viteReadyPromise.catch((err) => {
+      console.error('Failed to initialize Vite middleware:', err);
+      process.exit(1);
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      if (!viteMiddleware && viteReadyPromise) {
+        await viteReadyPromise;
+      }
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
+      return next();
+    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {

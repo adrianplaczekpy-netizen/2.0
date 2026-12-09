@@ -1485,6 +1485,8 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                           <span className="font-bold text-stone-900 text-sm">
                             {plan.tipo === 'cuota_conexion'
                               ? `Cuota de Conexión: ${formatGs(plan.monto_total)}`
+                              : plan.tipo === 'otros_trabajos'
+                              ? `Financiamiento de Trabajo: ${plan.descripcion || 'Trabajo'} (${formatGs(plan.monto_total)})`
                               : `Pérdida Financiada: ${formatGs(plan.monto_total)}`}
                           </span>
                           <span
@@ -1724,7 +1726,11 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
                   Financiamiento
                 </span>
                 <h3 className="font-bold text-stone-900 text-base">
-                  Editar Plan de Cuota de Conexión
+                  {planParaEditar.tipo === 'otros_trabajos'
+                    ? 'Editar Plan de Trabajo en Cuotas'
+                    : planParaEditar.tipo === 'perdida_financiada'
+                    ? 'Editar Plan de Pérdida Financiada'
+                    : 'Editar Plan de Cuota de Conexión'}
                 </h3>
               </div>
               <button

@@ -935,7 +935,7 @@ CREATE TABLE IF NOT EXISTS public.planes_financiamiento (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     medidor_id UUID NOT NULL REFERENCES public.medidores(id) ON DELETE RESTRICT,
     cliente_id UUID NOT NULL REFERENCES public.clientes(id) ON DELETE RESTRICT,
-    tipo VARCHAR(30) NOT NULL CHECK (tipo IN ('cuota_conexion', 'perdida_financiada')),
+    tipo VARCHAR(30) NOT NULL CHECK (tipo IN ('cuota_conexion', 'perdida_financiada', 'otros_trabajos')),
     descripcion TEXT,
     monto_total INTEGER NOT NULL CHECK (monto_total > 0),
     cantidad_cuotas INTEGER NOT NULL CHECK (cantidad_cuotas > 0),
@@ -1414,3 +1414,10 @@ ON public.user_roles
 FOR DELETE 
 TO authenticated 
 USING (public.is_admin());
+
+-- =====================================================================
+-- MIGRACIÓN IDEMPOTENTE: Financiamiento en cuotas de "Otros Trabajos"
+-- =====================================================================
+ALTER TABLE public.planes_financiamiento DROP CONSTRAINT IF EXISTS planes_financiamiento_tipo_check;
+ALTER TABLE public.planes_financiamiento ADD CONSTRAINT planes_financiamiento_tipo_check CHECK (tipo IN ('cuota_conexion', 'perdida_financiada', 'otros_trabajos'));
+

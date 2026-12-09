@@ -48,6 +48,8 @@ import {
   calcularIva10Incluido,
   contarBoletasVencidasAnteriores,
   generarSiguienteNumeroRecibo4Digitos,
+  formatearDescripcionConceptoPago,
+  coincideFiltroTipoPago,
 } from './facturacionHelpers';
 
 const medidorBase: Medidor = {
@@ -4710,5 +4712,170 @@ test('54. Cliente multimedidor: cada medidor genera contrato PDF independiente c
     'Edge Function debe recibir medidorId en querystring'
   );
 });
+
+test('48. Historial de Pagos diferencia descripcionConcepto entre Factura de agua, Recibo de agua y Cobro Personalizado, y filtra por tipoFiltro="recibos"', () => {
+  // 1. Helpers puros
+  assert.equal(
+    formatearDescripcionConceptoPago({
+      esPersonalizado: false,
+      tipoComprobante: 'factura_legal',
+      periodoFacturado: '2026-11',
+    }),
+    'Factura de agua (2026-11)'
+  );
+  assert.equal(
+    formatearDescripcionConceptoPago({
+      esPersonalizado: false,
+      tipoComprobante: 'recibo_sin_valor_fiscal',
+      periodoFacturado: '2026-11',
+    }),
+    'Recibo de agua (2026-11)'
+  );
+  assert.equal(
+    formatearDescripcionConceptoPago({
+      esPersonalizado: true,
+      conceptoPersonalizado: 'Cambio de medidor',
+      tipoComprobante: 'recibo_sin_valor_fiscal',
+    }),
+    'CAMBIO DE MEDIDOR'
+  );
+  assert.equal(
+    formatearDescripcionConceptoPago({
+      esPersonalizado: true,
+      conceptoPersonalizado: null,
+    }),
+    'COBRO PERSONALIZADO'
+  );
+
+  assert.equal(
+    coincideFiltroTipoPago({ esPersonalizado: false, tipo_comprobante: 'recibo_sin_valor_fiscal' }, 'recibos'),
+    true
+  );
+  assert.equal(
+    coincideFiltroTipoPago({ esPersonalizado: false, tipo_comprobante: 'factura_legal' }, 'recibos'),
+    false
+  );
+  assert.equal(
+    coincideFiltroTipoPago({ esPersonalizado: false, tipo_comprobante: 'recibo_sin_valor_fiscal' }, 'facturas'),
+    false
+  );
+
+  // 2. Integración en DatabaseEngine.getHistorialPagos
+  const data = db.getFullData();
+  const cli = {
+    id: 'cli-hist-recibo-48',
+    nombre_completo: 'María Giménez',
+    documento: '4.999.111',
+    direccion: 'Fracción San Gabriel',
+    telefono: '0981999111',
+    email: 'maria48@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-hist-recibo-48',
+    cliente_id: cli.id,
+    numero_medidor: 848,
+    estado: 'activo',
+  };
+  const facLegal: Factura = {
+    id: 'fac-hist-legal-48',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-10',
+    periodo_facturado: '2026-11',
+    fecha_emision: '2026-11-01',
+    fecha_vencimiento: '2026-11-30',
+    fecha_pago: null,
+    estado: 'pendiente',
+    total: 36000,
+    saldo_pendiente: 36000,
+    saldo: 36000,
+    monto_pagado: 0,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 1,
+    numero_factura: '001-002-0000848',
+    consumo_m3: 5,
+  };
+  const facRecibo: Factura = {
+    id: 'fac-hist-recibo-48',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-11',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-30',
+    fecha_pago: null,
+    estado: 'pendiente',
+    total: 40000,
+    saldo_pendiente: 40000,
+    saldo: 40000,
+    monto_pagado: 0,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 2,
+    numero_factura: '001-002-0000849',
+    consumo_m3: 7,
+  };
+  data.clientes.push(cli);
+  data.medidores.push(med);
+  data.facturas.push(facLegal, facRecibo);
+
+  const pagoFactura = db.registrarCobro({
+    facturaId: facLegal.id,
+    clienteId: cli.id,
+    medidorId: med.id,
+    monto: 36000,
+    metodoPago: 'efectivo',
+    tipoComprobante: 'factura_legal',
+  });
+  const pagoRecibo = db.registrarCobro({
+    facturaId: facRecibo.id,
+    clienteId: cli.id,
+    medidorId: med.id,
+    monto: 40000,
+    metodoPago: 'efectivo',
+    tipoComprobante: 'recibo_sin_valor_fiscal',
+  });
+  const pagoPers = db.registrarCobro({
+    facturaId: facRecibo.id,
+    clienteId: cli.id,
+    medidorId: med.id,
+    monto: 50000,
+    metodoPago: 'transferencia',
+    tipoComprobante: 'recibo_sin_valor_fiscal',
+    esConceptoPersonalizado: true,
+    conceptoPersonalizado: 'Cambio de medidor',
+  });
+
+  const histTodos = db.getHistorialPagos({ medidorId: med.id, tipoFiltro: 'todos' });
+  assert.equal(histTodos.total, 3);
+  const itemFactura = histTodos.pagos.find((p) => p.id === pagoFactura.pago.id)!;
+  const itemRecibo = histTodos.pagos.find((p) => p.id === pagoRecibo.pago.id)!;
+  const itemPers = histTodos.pagos.find((p) => p.id === pagoPers.pago.id)!;
+
+  assert.equal(itemFactura.descripcionConcepto, 'Factura de agua (2026-11)');
+  assert.equal(itemRecibo.descripcionConcepto, 'Recibo de agua (2026-12)');
+  assert.equal(itemPers.descripcionConcepto, 'CAMBIO DE MEDIDOR');
+
+  const histFacturas = db.getHistorialPagos({ medidorId: med.id, tipoFiltro: 'facturas' });
+  assert.equal(histFacturas.total, 1);
+  assert.equal(histFacturas.pagos[0].id, pagoFactura.pago.id);
+
+  const histRecibos = db.getHistorialPagos({ medidorId: med.id, tipoFiltro: 'recibos' });
+  assert.equal(histRecibos.total, 1);
+  assert.equal(histRecibos.pagos[0].id, pagoRecibo.pago.id);
+
+  const histPers = db.getHistorialPagos({ medidorId: med.id, tipoFiltro: 'personalizados' });
+  assert.equal(histPers.total, 1);
+  assert.equal(histPers.pagos[0].id, pagoPers.pago.id);
+
+  // 3. Verificar selector en FacturacionView.tsx
+  const factViewSrc = fs.readFileSync('src/components/FacturacionView.tsx', 'utf8');
+  assert.ok(factViewSrc.includes('value="recibos"'));
+  assert.ok(factViewSrc.includes('Recibos de agua'));
+});
+
 
 

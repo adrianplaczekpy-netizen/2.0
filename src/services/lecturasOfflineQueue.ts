@@ -215,3 +215,37 @@ export function getDeleteMotivoFieldConfig(facturaPagada: boolean): {
   };
 }
 
+const MESES_ES: Record<string, string> = {
+  '01': 'Enero',
+  '02': 'Febrero',
+  '03': 'Marzo',
+  '04': 'Abril',
+  '05': 'Mayo',
+  '06': 'Junio',
+  '07': 'Julio',
+  '08': 'Agosto',
+  '09': 'Septiembre',
+  '10': 'Octubre',
+  '11': 'Noviembre',
+  '12': 'Diciembre',
+};
+
+export function formatearPeriodoLabel(periodo: string): string {
+  const limpio = (periodo || '').trim();
+  const match = /^(\d{4})-(\d{2})$/.exec(limpio);
+  if (!match) return limpio;
+  const mesNombre = MESES_ES[match[2]];
+  return mesNombre ? `${limpio} (${mesNombre})` : limpio;
+}
+
+export function extraerPeriodosLecturasOrdenados(
+  lecturas: Array<{ periodo?: string | null }>
+): string[] {
+  const set = new Set<string>();
+  for (const l of lecturas) {
+    const p = (l.periodo || '').trim();
+    if (p) set.add(p);
+  }
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
+}
+

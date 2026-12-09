@@ -6,6 +6,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { db } from './database';
+import { calcularPlanOtrosTrabajos } from './facturacionHelpers';
+import { calcularFacturaIndividual } from './billingEngine';
+import { TARIFAS_DEFAULT } from './billingRules';
+import { limpiarDescripcionConceptoPDF } from './pdfService';
+import { SCHEMA_SQL } from './schemaSql';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -464,4 +469,290 @@ test('4. Si Supabase falla en INSERT o UPDATE, lanza error y NO modifica el esta
     /Error al anular cargo en Supabase/
   );
   assert.equal(db.getCargos().cargos[0].estado, 'pendiente');
+});
+
+test('5. calcularPlanOtrosTrabajos valida entradas y calcula montoCuota automáticamente', () => {
+  const ok = calcularPlanOtrosTrabajos({
+    descripcion: 'Extensión de cañería principal 15m',
+    montoTotal: 150000,
+    cantidadCuotas: 3,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(ok.valido, true);
+  assert.equal(ok.montoTotal, 150000);
+  assert.equal(ok.cantidadCuotas, 3);
+  assert.equal(ok.montoCuota, 50000);
+  assert.equal(ok.periodoInicio, '2026-12');
+
+  const descCorta = calcularPlanOtrosTrabajos({
+    descripcion: 'ab',
+    montoTotal: 100000,
+    cantidadCuotas: 2,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(descCorta.valido, false);
+
+  const montoCero = calcularPlanOtrosTrabajos({
+    descripcion: 'Cambio de llave maestra',
+    montoTotal: 0,
+    cantidadCuotas: 2,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(montoCero.valido, false);
+
+  const cuotasInvalidas = calcularPlanOtrosTrabajos({
+    descripcion: 'Cambio de llave maestra',
+    montoTotal: 90000,
+    cantidadCuotas: 0,
+    periodoInicio: '2026-12',
+  });
+  assert.equal(cuotasInvalidas.valido, false);
+});
+
+test('6. agregarPlanOtrosTrabajosAsync persiste plan en Supabase y aparece en ficha de cliente y listado', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const plan = await db.agregarPlanOtrosTrabajosAsync(
+    {
+      medidor_id: MEDIDOR_ID,
+      cliente_id: CLIENTE_ID,
+      descripcion: 'Reparación de acometida domiciliaria',
+      monto_total: 180000,
+      cantidad_cuotas: 3,
+      periodo_inicio: '2026-11',
+      registrado_por: ADMIN_USER_ID,
+    },
+    { clientOverride: mock.client }
+  );
+
+  assert.equal(plan.tipo, 'otros_trabajos');
+  assert.equal(plan.monto_total, 180000);
+  assert.equal(plan.cantidad_cuotas, 3);
+  assert.equal(plan.monto_cuota, 60000);
+  assert.equal(plan.cuotas_pagadas, 0);
+  assert.equal(plan.estado, 'activo');
+  assert.equal(mock.tables.planes_financiamiento.length, 1);
+
+  // Verificar no mutación y mensaje accionable si falla Supabase por constraint desactualizado
+  mock.setFailInsert('new row for relation "planes_financiamiento" violates check constraint "planes_financiamiento_tipo_check"');
+  await assert.rejects(
+    () =>
+      db.agregarPlanOtrosTrabajosAsync(
+        {
+          medidor_id: MEDIDOR_ID,
+          cliente_id: CLIENTE_ID,
+          descripcion: 'Trabajo fallido',
+          monto_total: 90000,
+          cantidad_cuotas: 3,
+          periodo_inicio: '2026-11',
+          registrado_por: ADMIN_USER_ID,
+        },
+        { clientOverride: mock.client }
+      ),
+    (err: any) => {
+      assert.match(err.message, /Error al registrar trabajo en cuotas/);
+      assert.match(err.message, /planes_financiamiento_tipo_check/);
+      assert.match(err.message, /SQL Editor/);
+      return true;
+    }
+  );
+  assert.equal(db.getPlanesOtrosTrabajosEnriquecidos().length, 1);
+  assert.ok(SCHEMA_SQL.includes("'otros_trabajos'"));
+  assert.ok(SCHEMA_SQL.includes('DROP CONSTRAINT IF EXISTS planes_financiamiento_tipo_check'));
+
+  // Recargar desde Supabase y verificar enriquecimiento y ficha del cliente
+  mock.setFailInsert(null);
+  db.clearData();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const planesEnriquecidos = db.getPlanesOtrosTrabajosEnriquecidos();
+  assert.equal(planesEnriquecidos.length, 1);
+  assert.equal(planesEnriquecidos[0].descripcion, 'Reparación de acometida domiciliaria');
+  assert.equal(planesEnriquecidos[0].numeroMedidor, 3);
+
+  const detalleCliente = db.getClienteDetalle(CLIENTE_ID);
+  assert.equal(detalleCliente.planesFinanciamiento.length, 1);
+  assert.equal(detalleCliente.planesFinanciamiento[0].tipo, 'otros_trabajos');
+});
+
+test('7. calcularFacturaIndividual incluye planes activos de otros_trabajos según periodo_inicio, suma a ERSSAN y no avanza cuotas al emitir', () => {
+  const medidor = {
+    id: MEDIDOR_ID,
+    numero_medidor: 3,
+    cliente_id: CLIENTE_ID,
+    direccion: 'Calle Palma 123',
+    zona: 'Centro',
+    latitud: -25.4,
+    longitud: -57.3,
+    estado: 'activo' as const,
+    lectura_inicial: 0,
+    fecha_instalacion: '2026-01-05',
+    fecha_corte: null,
+    mora_congelada: null,
+  };
+
+  const planActivo = {
+    id: '55555555-5555-4555-8555-555555555555',
+    medidor_id: MEDIDOR_ID,
+    cliente_id: CLIENTE_ID,
+    tipo: 'otros_trabajos' as const,
+    descripcion: 'Cambio de caño maestro',
+    monto_total: 150000,
+    cantidad_cuotas: 3,
+    monto_cuota: 50000,
+    periodo_inicio: '2026-11',
+    cuotas_pagadas: 0,
+    estado: 'activo' as const,
+    registrado_por: ADMIN_USER_ID,
+    fecha_registro: '2026-11-01T10:00:00.000Z',
+  };
+
+  const planFuturo = {
+    ...planActivo,
+    id: '66666666-6666-4666-8666-666666666666',
+    descripcion: 'Trabajo futuro',
+    periodo_inicio: '2026-12',
+  };
+
+  const lectura = {
+    id: '77777777-7777-4777-8777-777777777777',
+    medidor_id: MEDIDOR_ID,
+    periodo: '2026-10',
+    lectura_anterior: 0,
+    lectura_actual: 5,
+    consumo_m3: 5,
+    fecha_lectura: '2026-10-30',
+    foto_medidor_url: 'data:image/png;base64,iVBORw0KGgo=',
+    lector_id: ADMIN_USER_ID,
+    registrado_por: ADMIN_USER_ID,
+    fecha_registro: '2026-10-30T10:00:00.000Z',
+    estado: 'confirmada' as const,
+  };
+
+  const res = calcularFacturaIndividual({
+    medidor,
+    clienteId: CLIENTE_ID,
+    periodo: '2026-11',
+    tarifa: TARIFAS_DEFAULT,
+    lecturaMes: lectura,
+    facturasImpagasAnteriores: [],
+    cargosPendientes: [],
+    planesFinanciamiento: [planActivo, planFuturo],
+    correlativoPorMedidor: 2,
+  });
+
+  const detTrabajo = res.detalles.find((d) => d.concepto === 'otros_trabajos');
+  assert.ok(detTrabajo);
+  assert.equal(detTrabajo.descripcion, 'Trabajo: Cambio de caño maestro (Cuota 1 de 3)');
+  assert.equal(detTrabajo.monto, 50000);
+  // No debe haber otro trabajo del plan futuro
+  assert.equal(res.detalles.filter((d) => d.concepto === 'otros_trabajos').length, 1);
+
+  // Base ERSSAN = consumo mínimo (36.000) + cuota otros_trabajos (50.000) = 86.000 -> ERSSAN 2% = 1.720 -> Total = 87.720
+  const detErssan = res.detalles.find((d) => d.concepto === 'erssan');
+  assert.ok(detErssan);
+  assert.equal(detErssan.monto, Math.round((36000 + 50000) * 0.02));
+  assert.equal(res.factura.total, 86000 + detErssan.monto);
+
+  // Emisión NO avanza cuotas_pagadas
+  assert.equal(planActivo.cuotas_pagadas, 0);
+
+  // PDF limpia conservando número de cuota para trabajo financiado, pero mantiene comportamiento previo en cargo común
+  assert.equal(
+    limpiarDescripcionConceptoPDF(detTrabajo.descripcion, 'otros_trabajos'),
+    'TRABAJO: CAMBIO DE CAÑO MAESTRO (1 DE 3)'
+  );
+  assert.equal(
+    limpiarDescripcionConceptoPDF('Cambio de caño (vereda)', 'otros_trabajos'),
+    'CAMBIO DE CAÑO'
+  );
+});
+
+test('8. registrarCobroAsync avanza cuotas_pagadas de otros_trabajos solo al cancelar factura y marca completado en la última cuota', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const plan = await db.agregarPlanOtrosTrabajosAsync(
+    {
+      medidor_id: MEDIDOR_ID,
+      cliente_id: CLIENTE_ID,
+      descripcion: 'Instalación de caja protectora',
+      monto_total: 100000,
+      cantidad_cuotas: 2,
+      periodo_inicio: '2026-11',
+      registrado_por: ADMIN_USER_ID,
+    },
+    { clientOverride: mock.client }
+  );
+
+  // Emitir factura 1 (Cuota 1 de 2)
+  db.registrarLectura({
+    numeroMedidor: 3,
+    lecturaActual: 5,
+    fechaLectura: '2026-10-31',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+  });
+  const gen1 = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 3,
+    periodoConsumo: '2026-10',
+    periodoFacturado: '2026-11',
+  });
+  const fac1 = gen1.factura;
+  const detPlan1 = gen1.detalles.find((d) => d.concepto === 'otros_trabajos');
+  assert.equal(detPlan1?.descripcion, 'Trabajo: Instalación de caja protectora (Cuota 1 de 2)');
+
+  // Pago parcial NO debe avanzar cuota
+  await db.registrarCobroAsync({
+    facturaId: fac1.id,
+    monto: 20000,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0000001',
+    cobradorId: ADMIN_USER_ID,
+  });
+  assert.equal(db.getPlanesFinanciamiento().find((p) => p.id === plan.id)?.cuotas_pagadas, 0);
+
+  // Saldo restante cancela factura 1 -> avanza a Cuota 1 pagada (estado sigue activo)
+  await db.registrarCobroAsync({
+    facturaId: fac1.id,
+    monto: fac1.total - 20000,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0000002',
+    cobradorId: ADMIN_USER_ID,
+  });
+  let planActual = db.getPlanesFinanciamiento().find((p) => p.id === plan.id)!;
+  assert.equal(planActual.cuotas_pagadas, 1);
+  assert.equal(planActual.estado, 'activo');
+
+  // Emitir y pagar factura 2 (Cuota 2 de 2) -> marca completado
+  db.registrarLectura({
+    numeroMedidor: 3,
+    lecturaActual: 10,
+    fechaLectura: '2026-11-30',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+  });
+  const gen2 = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 3,
+    periodoConsumo: '2026-11',
+    periodoFacturado: '2026-12',
+  });
+  const fac2 = gen2.factura;
+  const detPlan2 = gen2.detalles.find((d) => d.concepto === 'otros_trabajos');
+  assert.equal(detPlan2?.descripcion, 'Trabajo: Instalación de caja protectora (Cuota 2 de 2)');
+
+  await db.registrarCobroAsync({
+    facturaId: fac2.id,
+    monto: fac2.total,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0000003',
+    cobradorId: ADMIN_USER_ID,
+  });
+
+  planActual = db.getPlanesFinanciamiento().find((p) => p.id === plan.id)!;
+  assert.equal(planActual.cuotas_pagadas, 2);
+  assert.equal(planActual.estado, 'completado');
 });

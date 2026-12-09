@@ -786,6 +786,59 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
               </div>
             </div>
 
+            {clienteDetalle.planesFinanciamiento && clienteDetalle.planesFinanciamiento.length > 0 && (
+              <div className="space-y-2">
+                <h3 className="font-bold text-stone-900 text-sm">
+                  Planes de Financiamiento ({clienteDetalle.planesFinanciamiento.length})
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {clienteDetalle.planesFinanciamiento.map((plan) => {
+                    const med = clienteDetalle.medidores.find((m) => m.id === plan.medidor_id);
+                    const tituloPlan =
+                      plan.tipo === 'cuota_conexion'
+                        ? 'Cuota de Conexión'
+                        : plan.tipo === 'otros_trabajos'
+                        ? `Financiamiento de Trabajo: ${plan.descripcion || 'Trabajo'}`
+                        : 'Pérdida Financiada';
+                    return (
+                      <div
+                        key={plan.id}
+                        className="p-3 rounded-xl border border-stone-200 bg-stone-50 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <span className="font-bold text-stone-900 block">{tituloPlan}</span>
+                            <span className="text-[11px] text-stone-500">
+                              Medidor #{med?.numero_medidor ?? '-'} • Inicio {plan.periodo_inicio}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-sm font-bold uppercase text-[10px] shrink-0 ${
+                              plan.estado === 'activo'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : plan.estado === 'completado'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-stone-200 text-stone-700'
+                            }`}
+                          >
+                            {plan.estado}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-stone-700 pt-1 border-t border-stone-200">
+                          <span>
+                            Cuotas: <b>{plan.cuotas_pagadas} de {plan.cantidad_cuotas}</b> ({formatGs(plan.monto_cuota)}/mes)
+                          </span>
+                          <span className="font-bold text-stone-900">
+                            {formatGs(plan.monto_total)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="pt-3 border-t border-stone-200 flex justify-end">
               <button
                 type="button"

@@ -24,9 +24,11 @@ import {
   formatearMensajePagoExitoso,
   calcularPeriodoFacturadoSugerido,
   validarSolicitudFacturaIndividual,
+  calcularMoraDinamicaAlCobro,
 } from './facturacionHelpers';
 import { DetalleFactura } from '../types';
 import { formatGs } from './billingRules';
+import { calcularFacturaIndividual } from './billingEngine';
 import { db } from './database';
 
 test('1. ordenarYFiltrarDetalles ordena estrictamente conceptos 1..8 y oculta monto <= 0', () => {
@@ -571,6 +573,290 @@ test('11. generarFacturaIndividualAsync emite SOLO 1 factura para medidor 10 y p
   assert.match(panelSrc, /generarFacturaIndividualAsync/);
   assert.match(panelSrc, /ind-periodo-consumo/);
 });
+
+test('12. calcularMoraDinamicaAlCobro calcula mora sin duplicar y modales muestran recargo y total actualizado', () => {
+  const facVencidaSinMora = {
+    estado: 'pendiente' as const,
+    fecha_vencimiento: '2026-10-31',
+    total: 36720,
+    saldo_pendiente: 36720,
+    monto_pagado: 0,
+    detalles: [
+      { id: 'd1', factura_id: 'f1', concepto: 'consumo_agua' as const, descripcion: 'Consumo', monto: 36000 },
+      { id: 'd2', factura_id: 'f1', concepto: 'erssan' as const, descripcion: 'ERSSAN', monto: 720 },
+    ],
+  };
+
+  // Vencida por fecha (2026-11-05 > 2026-10-31) y sin concepto mora -> suma 3.000 Gs.
+  const infoAplica = calcularMoraDinamicaAlCobro({
+    factura: { ...facVencidaSinMora, periodo_facturado: '2026-10' },
+    detalles: facVencidaSinMora.detalles,
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-11-05',
+  });
+  assert.equal(infoAplica.aplicaMora, true);
+  assert.equal(infoAplica.montoMora, 3000);
+  assert.equal(infoAplica.totalConMora, 39720);
+  assert.equal(infoAplica.etiquetaMoraModal, 'Recargo por Mora (vencida en Noviembre):');
+  assert.equal(infoAplica.descripcionDetalleMora, 'Recargo por mora (vencimiento 2026-10)');
+
+  // Al día (2026-10-31 <= 2026-10-31) -> no aplica mora
+  const infoAlDia = calcularMoraDinamicaAlCobro({
+    factura: facVencidaSinMora,
+    detalles: facVencidaSinMora.detalles,
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-10-31',
+  });
+  assert.equal(infoAlDia.aplicaMora, false);
+  assert.equal(infoAlDia.montoMora, 0);
+  assert.equal(infoAlDia.totalConMora, 36720);
+
+  // Ya tiene concepto 'mora' propio en detalles (sin deuda anterior) -> NO duplica
+  const infoYaConMora = calcularMoraDinamicaAlCobro({
+    factura: facVencidaSinMora,
+    detalles: [
+      ...facVencidaSinMora.detalles,
+      { id: 'd3', factura_id: 'f1', concepto: 'mora', descripcion: 'Recargo por mora', monto: 3000 },
+    ],
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-11-05',
+  });
+  assert.equal(infoYaConMora.aplicaMora, false);
+  assert.equal(infoYaConMora.yaTieneMoraEnDetalles, true);
+  assert.equal(infoYaConMora.montoMora, 0);
+  assert.equal(infoYaConMora.totalConMora, 36720);
+
+  // Factura ya pagada -> totalConMora 0
+  const infoPagada = calcularMoraDinamicaAlCobro({
+    factura: { ...facVencidaSinMora, estado: 'pagada', saldo_pendiente: 0 },
+    detalles: facVencidaSinMora.detalles,
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-11-05',
+  });
+  assert.equal(infoPagada.aplicaMora, false);
+  assert.equal(infoPagada.totalConMora, 0);
+
+  // Verificar integración en FacturaDetalleModal.tsx y CajaCobranzasView.tsx
+  const detalleModalSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/FacturaDetalleModal.tsx'),
+    'utf8'
+  );
+  const cajaViewSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/CajaCobranzasView.tsx'),
+    'utf8'
+  );
+  for (const src of [detalleModalSrc, cajaViewSrc]) {
+    assert.match(src, /calcularMoraDinamicaAlCobro/);
+    assert.match(src, /etiquetaMoraModal/);
+    assert.match(src, /Total a Pagar/);
+    assert.match(src, /aplicarMoraDinamica/);
+  }
+});
+
+test('13. Pago parcial con mora dinámica registrada al cobro NO vuelve a sumar mora en la siguiente factura', async () => {
+  db.clearData();
+
+  const cli = db.agregarCliente({
+    nombre_completo: 'Carlos Mora Sin Duplicar',
+    documento: '5544332',
+    direccion: 'Itauguá Centro',
+    telefono: '0981555666',
+    email: 'carlos@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 77,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Itauguá Centro',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+
+  // Período 1 (consumo 2026-08 -> factura 2026-09): 5 m³ = 36.000 + ERSSAN 720 = 36.720
+  db.registrarLectura({
+    numeroMedidor: 77,
+    lecturaActual: 5,
+    fechaLectura: '2026-08-25',
+    fotoUrl: 'https://example.com/77-08.jpg',
+    estado: 'confirmada',
+  });
+  const gen1 = db.ejecutarFacturacionMensual('2026-09');
+  assert.equal(gen1.facturasGeneradas.length, 1);
+  const fac1 = gen1.facturasGeneradas[0];
+  assert.equal(fac1.total, 36720);
+
+  // Pago parcial fuera de término el 2026-10-05 (luego del vencimiento 2026-09-30) con mora dinámica
+  const resCobro = await db.registrarCobroAsync({
+    facturaId: fac1.id,
+    monto: 10000,
+    metodoPago: 'efectivo',
+    fechaPago: '2026-10-05',
+    numeroRecibo: 'REC-MORA-PARCIAL-1',
+    aplicarMoraDinamica: true,
+    moraDinamica: 3000,
+    fechaReferencia: '2026-10-05',
+  });
+  assert.equal(resCobro.factura?.total, 39720);
+  assert.equal(resCobro.saldoRestante, 29720);
+  assert.ok(
+    resCobro.factura?.detalles?.some(
+      (d) =>
+        d.concepto === 'mora' &&
+        d.monto === 3000 &&
+        /vencimiento 2026-09/i.test(d.descripcion)
+    )
+  );
+
+  // Período 2 (consumo 2026-09 -> factura 2026-10): 5 m³ = 36.000; deuda anterior ya incluye la mora (29.720),
+  // por lo tanto el motor NO debe sumar otra mora de 3.000 por esa boleta.
+  const lec2 = db.registrarLectura({
+    numeroMedidor: 77,
+    lecturaActual: 10,
+    fechaLectura: '2026-09-25',
+    fotoUrl: 'https://example.com/77-09.jpg',
+    estado: 'confirmada',
+  });
+
+  const data = db.getFullData();
+  const lecturasMed = data.lecturas.filter((l) => l.medidor_id === med.id);
+  const calc = calcularFacturaIndividual({
+    medidor: data.medidores.find((m) => m.id === med.id)!,
+    clienteId: cli.id,
+    periodo: '2026-10',
+    lecturaMes: lec2.lectura,
+    lecturasAnteriores: lecturasMed.filter((l) => l.id !== lec2.lectura.id),
+    facturasImpagasAnteriores: data.facturas.filter((f) => f.medidor_id === med.id),
+    cargosPendientes: [],
+    planesFinanciamiento: [],
+    tarifa: db.getTarifasVigentes(),
+    correlativoPorMedidor: 2,
+    fechaReferencia: new Date('2026-10-15T12:00:00Z'),
+  });
+
+  const detalleDeuda = calc.detalles.find((d) => d.concepto === 'deuda_anterior');
+  const detalleMora = calc.detalles.find((d) => d.concepto === 'mora');
+  assert.equal(detalleDeuda?.monto, 26720);
+  assert.equal(detalleMora?.monto, 3000); // Conserva solo la mora ya registrada; NO suma otros 3.000
+  assert.equal((detalleDeuda?.monto || 0) + (detalleMora?.monto || 0), 29720);
+});
+
+test('14. Medidor 530 (2 boletas): boleta de Noviembre con mora de Octubre suma +3.000 Gs. al cobrar vencida en Diciembre y no duplica luego', async () => {
+  db.clearData();
+
+  const cli = db.agregarCliente({
+    nombre_completo: 'Usuario Medidor 530',
+    documento: '5305301',
+    direccion: 'San Gabriel - Medidor 530',
+    telefono: '0981530530',
+    email: 'm530@example.com',
+  });
+  const med530 = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 530,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'San Gabriel - Medidor 530',
+    zona: 'SAN GABRIEL',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+
+  // Boleta de Octubre (consumo 2026-09 -> factura 2026-10), impaga al llegar Noviembre
+  db.registrarLectura({
+    numeroMedidor: 530,
+    lecturaActual: 5,
+    fechaLectura: '2026-09-25',
+    fotoUrl: 'https://example.com/530-09.jpg',
+    estado: 'confirmada',
+  });
+  db.ejecutarFacturacionMensual('2026-10', '2026-10-01');
+
+  // Boleta de Noviembre (consumo 2026-10 -> factura 2026-11), emitida el 2026-11-01 con deuda + mora de Octubre
+  db.registrarLectura({
+    numeroMedidor: 530,
+    lecturaActual: 10,
+    fechaLectura: '2026-10-25',
+    fotoUrl: 'https://example.com/530-10.jpg',
+    estado: 'confirmada',
+  });
+  const genNov = db.ejecutarFacturacionMensual('2026-11', '2026-11-01');
+  assert.equal(genNov.facturasGeneradas.length, 1);
+  const facNov = db.getFacturaPorId(genNov.facturasGeneradas[0].id)!;
+  assert.equal(facNov.factura.periodo_facturado, '2026-11');
+  assert.equal(facNov.factura.fecha_vencimiento, '2026-11-30');
+  // Ya trae la mora consolidada de Octubre ("Recargo por mora (1 boleta × 3.000)")
+  assert.ok(
+    facNov.detalles.some((d) => d.concepto === 'mora' && /1 boleta/i.test(d.descripcion) && d.monto === 3000)
+  );
+
+  const totalNovAntesCobro = facNov.factura.total;
+
+  // En Diciembre (09/12/2026), al abrir el modal de cobro para la factura de Noviembre:
+  // Debe sumar +3.000 Gs. por el atraso propio de Noviembre además de la mora de Octubre ya incluida.
+  const infoDic = calcularMoraDinamicaAlCobro({
+    factura: facNov.factura,
+    detalles: facNov.detalles,
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-12-09',
+  });
+  assert.equal(infoDic.estaVencidaPorFecha, true);
+  assert.equal(infoDic.mesesAtraso, 1);
+  assert.equal(infoDic.morasExistentes, 1);
+  assert.equal(infoDic.aplicaMora, true);
+  assert.equal(infoDic.montoMora, 3000);
+  assert.equal(infoDic.totalMoras, 2);
+  assert.equal(infoDic.totalConMora, totalNovAntesCobro + 3000);
+  assert.equal(infoDic.etiquetaMoraModal, 'Recargo por Mora (vencida en Diciembre):');
+  assert.equal(infoDic.descripcionDetalleMora, 'Recargo por mora (vencimiento 2026-11)');
+
+  // Registrar pago parcial el 2026-12-09 -> agrega la línea 'Recargo por mora (vencimiento 2026-11)'
+  const pagoParcial = await db.registrarCobroAsync({
+    facturaId: facNov.factura.id,
+    monto: 20000,
+    metodoPago: 'efectivo',
+    fechaPago: '2026-12-09',
+    numeroRecibo: 'REC-530-PARCIAL',
+    aplicarMoraDinamica: true,
+    moraDinamica: 3000,
+    fechaReferencia: '2026-12-09',
+  });
+  assert.equal(pagoParcial.factura?.total, totalNovAntesCobro + 3000);
+  assert.equal(pagoParcial.saldoRestante, totalNovAntesCobro + 3000 - 20000);
+  const morasEnNov = (pagoParcial.factura?.detalles || []).filter((d) => d.concepto === 'mora');
+  assert.equal(morasEnNov.length, 2);
+  assert.ok(morasEnNov.some((d) => /vencimiento 2026-11/i.test(d.descripcion)));
+
+  // Si vuelve el 2026-12-15 a pagar el resto de Noviembre, NO vuelve a sumar otra mora de Noviembre
+  const facNovDespues = db.getFacturaPorId(facNov.factura.id)!;
+  const infoSegundoCobro = calcularMoraDinamicaAlCobro({
+    factura: facNovDespues.factura,
+    detalles: facNovDespues.detalles,
+    montoMoraFijo: 3000,
+    fechaReferencia: '2026-12-15',
+  });
+  assert.equal(infoSegundoCobro.yaTieneMoraEnDetalles, true);
+  assert.equal(infoSegundoCobro.aplicaMora, false);
+  assert.equal(infoSegundoCobro.montoMora, 0);
+  assert.equal(infoSegundoCobro.totalConMora, facNovDespues.factura.saldo_pendiente);
+
+  // Pago total del remanente deja la factura de Noviembre saldada y medidor activo
+  const pagoFinal = await db.registrarCobroAsync({
+    facturaId: facNov.factura.id,
+    monto: infoSegundoCobro.totalConMora,
+    metodoPago: 'efectivo',
+    fechaPago: '2026-12-15',
+    numeroRecibo: 'REC-530-FINAL',
+    aplicarMoraDinamica: infoSegundoCobro.aplicaMora,
+    moraDinamica: infoSegundoCobro.montoMora,
+    fechaReferencia: '2026-12-15',
+  });
+  assert.equal(pagoFinal.saldoRestante, 0);
+  assert.equal(pagoFinal.factura?.estado, 'pagada');
+  assert.equal(med530.estado, 'activo');
+});
+
 
 
 

@@ -27,8 +27,13 @@ import {
   verificarAlertaConsumo,
   validarLecturaIngreso,
   validarEdicionLectura,
+  calcularPeriodoSiguiente,
 } from '../services/billingRules';
-import { Lectura } from '../types';
+import {
+  contarBoletasVencidasAnteriores,
+  validarSolicitudFacturaIndividual,
+} from '../services/facturacionHelpers';
+import { DetalleFactura, Factura, Lectura } from '../types';
 import {
   Camera,
   SwitchCamera,
@@ -58,8 +63,13 @@ import {
   FileDown,
   WifiOff,
   RefreshCw,
+  Printer,
 } from 'lucide-react';
-import { descargarBoletaServer } from '../services/apiPdfService';
+import {
+  generarBoletaTermica80mm,
+  descargarPdfDocumento,
+  pdfDocToValidBlob,
+} from '../services/pdfService';
 
 export const LecturasMobileView: React.FC = () => {
   const { user } = useAuth();
@@ -78,6 +88,14 @@ export const LecturasMobileView: React.FC = () => {
   const [fechaLectura, setFechaLectura] = useState<string>(
     new Date().toISOString().split('T')[0]
   );
+  const [periodoConsumo, setPeriodoConsumo] = useState<string>(() =>
+    new Date().toISOString().split('T')[0].slice(0, 7)
+  );
+  const [periodoFacturado, setPeriodoFacturado] = useState<string>(() =>
+    calcularPeriodoSiguiente(new Date().toISOString().split('T')[0].slice(0, 7))
+  );
+  const [periodoConsumoEditado, setPeriodoConsumoEditado] = useState<boolean>(false);
+  const [periodoFacturadoEditado, setPeriodoFacturadoEditado] = useState<boolean>(false);
   const [lecturaActualInput, setLecturaActualInput] = useState<string>('');
   const [fotoUrl, setFotoUrl] = useState<string>('');
   const [fotoKb, setFotoKb] = useState<number>(0);
@@ -122,13 +140,26 @@ export const LecturasMobileView: React.FC = () => {
     'confirmada' | 'borrador'
   >('confirmada');
 
+  // Modal de éxito tras confirmar lectura (permite imprimir ticket 80mm antes de avanzar)
+  const [lecturaConfirmadaExito, setLecturaConfirmadaExito] = useState<{
+    lectura: Lectura;
+    factura: Factura;
+    detalles: DetalleFactura[];
+    consumoM3: number;
+    numeroMedidor: number;
+    clienteNombre: string;
+    ticketImpreso: boolean;
+    mostrarConfirmacionSiguiente: boolean;
+  } | null>(null);
+  const [imprimiendoTicketExito, setImprimiendoTicketExito] = useState<boolean>(false);
+  const [errorTicketExito, setErrorTicketExito] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileGalleryInputRef = useRef<HTMLInputElement>(null);
   const fileObsInputRef = useRef<HTMLInputElement>(null);
   const fileObsGalleryInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
-  const autoAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // --- ESTADOS PARA HISTORIAL DE LECTURAS ---
   const [historialPage, setHistorialPage] = useState<number>(1);
@@ -241,29 +272,150 @@ export const LecturasMobileView: React.FC = () => {
     };
   }, []);
 
-  const handleDescargarBoleta = async (facturaId: string, medidorNum: number, periodo: string) => {
+  const handleDescargarBoleta = (facturaId: string, medidorNum: number, periodo: string) => {
     setGeneratingBoletaId(facturaId);
     setPdfError(null);
     try {
-      const filename = `Boleta_${periodo}_Med_${medidorNum}.pdf`;
-      await descargarBoletaServer(facturaId, filename);
+      const data = db.getFacturaPorId(facturaId);
+      if (!data) {
+        throw new Error('No se encontraron los datos de la boleta seleccionada.');
+      }
+
+      const { factura, cliente, medidor, detalles } = data;
+      const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
+      const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+        facturasMedidor,
+        factura
+      );
+
+      const doc = generarBoletaTermica80mm({
+        factura,
+        cliente,
+        medidor,
+        detalles: detalles.length > 0 ? detalles : factura.detalles,
+        facturasMedidor,
+        boletasVencidasAnteriores,
+      });
+      const filename = `Ticket_80mm_${factura.periodo_facturado || periodo}_Med_${medidor.numero_medidor || medidorNum}.pdf`;
+      descargarPdfDocumento(doc, filename);
     } catch (err: any) {
-      setPdfError(err.message || 'No se pudo generar el PDF. Intentá de nuevo.');
+      setPdfError(
+        err?.message || 'No se pudo generar el ticket térmico de 80mm. Intentá de nuevo.'
+      );
     } finally {
       setGeneratingBoletaId(null);
     }
   };
 
-  const clearAutoAdvanceTimer = () => {
-    if (autoAdvanceTimerRef.current) {
-      clearTimeout(autoAdvanceTimerRef.current);
-      autoAdvanceTimerRef.current = null;
-    }
+  const handleAvanzarSiguienteMedidorDesdeExito = () => {
+    setLecturaConfirmadaExito(null);
+    setErrorTicketExito(null);
+    setSelectedMedidorNum((prev) => {
+      const next = prev < tarifa.max_numero_medidor ? prev + 1 : prev;
+      setNumeroMedidorInput(String(next));
+      return next;
+    });
+    resetFormCampos();
   };
 
-  useEffect(() => {
-    return () => clearAutoAdvanceTimer();
-  }, []);
+  const handleImprimirTicketExito = () => {
+    if (!lecturaConfirmadaExito) return;
+    setImprimiendoTicketExito(true);
+    setErrorTicketExito(null);
+    try {
+      const dataDb = db.getFacturaPorId(lecturaConfirmadaExito.factura.id);
+      const factura = dataDb?.factura || lecturaConfirmadaExito.factura;
+      const detalles =
+        dataDb && dataDb.detalles.length > 0
+          ? dataDb.detalles
+          : lecturaConfirmadaExito.detalles;
+      const medidor =
+        dataDb?.medidor || db.getMedidorPorNumero(lecturaConfirmadaExito.numeroMedidor);
+      const cliente =
+        dataDb?.cliente ||
+        (medidor
+          ? db.getFullData().clientes.find((c) => c.id === medidor.cliente_id)
+          : undefined);
+
+      if (!factura || !medidor || !cliente) {
+        throw new Error(
+          `No se encontró la factura guardada en base de datos para el Medidor N° ${lecturaConfirmadaExito.numeroMedidor}.`
+        );
+      }
+
+      const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
+      const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+        facturasMedidor,
+        factura
+      );
+
+      const doc = generarBoletaTermica80mm({
+        factura,
+        cliente,
+        medidor,
+        detalles: detalles.length > 0 ? detalles : factura.detalles,
+        facturasMedidor,
+        boletasVencidasAnteriores,
+      });
+
+      const filename = `Ticket_80mm_${factura.periodo_facturado || lecturaConfirmadaExito.lectura.periodo}_Med_${medidor.numero_medidor}.pdf`;
+      descargarPdfDocumento(doc, filename);
+
+      const blob = pdfDocToValidBlob(doc);
+      const blobUrl = window.URL.createObjectURL(blob);
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.src = blobUrl;
+      document.body.appendChild(iframe);
+
+      const marcarPostImpresion = () => {
+        setLecturaConfirmadaExito((prev) =>
+          prev
+            ? {
+                ...prev,
+                ticketImpreso: true,
+                mostrarConfirmacionSiguiente: true,
+              }
+            : null
+        );
+      };
+
+      iframe.onload = () => {
+        let marcado = false;
+        const finalizar = () => {
+          if (marcado) return;
+          marcado = true;
+          marcarPostImpresion();
+        };
+        try {
+          iframe.contentWindow?.addEventListener('afterprint', finalizar, { once: true });
+          window.addEventListener('afterprint', finalizar, { once: true });
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+          setTimeout(finalizar, 600);
+        } catch {
+          finalizar();
+        }
+        setTimeout(() => {
+          if (iframe.parentNode) {
+            iframe.parentNode.removeChild(iframe);
+          }
+          window.URL.revokeObjectURL(blobUrl);
+        }, 60000);
+      };
+    } catch (err: any) {
+      setErrorTicketExito(
+        err?.message || 'No se pudo generar el ticket térmico de 80mm. Intentá de nuevo.'
+      );
+    } finally {
+      setImprimiendoTicketExito(false);
+    }
+  };
 
   // Obtener datos del medidor seleccionado para Toma Móvil (búsqueda exacta por número)
   const medidorActual = db.getMedidorPorNumero(selectedMedidorNum);
@@ -469,7 +621,6 @@ export const LecturasMobileView: React.FC = () => {
 
   const handleBuscarMedidor = (e: React.FormEvent) => {
     e.preventDefault();
-    clearAutoAdvanceTimer();
     const num = parseInt(numeroMedidorInput.trim(), 10);
     if (!isNaN(num) && num >= 1 && num <= tarifa.max_numero_medidor) {
       setSelectedMedidorNum(num);
@@ -510,7 +661,6 @@ export const LecturasMobileView: React.FC = () => {
   };
 
   const handleSiguienteMedidor = () => {
-    clearAutoAdvanceTimer();
     if (selectedMedidorNum < tarifa.max_numero_medidor) {
       const next = selectedMedidorNum + 1;
       setSelectedMedidorNum(next);
@@ -520,7 +670,6 @@ export const LecturasMobileView: React.FC = () => {
   };
 
   const handleAnteriorMedidor = () => {
-    clearAutoAdvanceTimer();
     if (selectedMedidorNum > 1) {
       const prev = selectedMedidorNum - 1;
       setSelectedMedidorNum(prev);
@@ -550,6 +699,17 @@ export const LecturasMobileView: React.FC = () => {
       return;
     }
 
+    const validacionPeriodos = validarSolicitudFacturaIndividual({
+      numeroMedidor: medidorActual.numero_medidor,
+      periodoConsumo,
+      periodoFacturado,
+    });
+
+    if (!validacionPeriodos.valido) {
+      setErrorValidacion(validacionPeriodos.error || 'Los períodos seleccionados no son válidos.');
+      return;
+    }
+
     if (!fotoUrl) {
       setErrorValidacion('La foto del medidor es obligatoria.');
       return;
@@ -575,12 +735,15 @@ export const LecturasMobileView: React.FC = () => {
 
     const numeroMedidorConfirmado = medidorActual.numero_medidor;
     const finalFoto = fotoUrl || generarFotoPlaceholder(numeroMedidorConfirmado, lecturaActualNum);
+    const periodoConsumoFinal = periodoConsumo.trim();
+    const periodoFacturadoFinal = periodoFacturado.trim();
 
     try {
       const res = await db.registrarLecturaAsync({
         numeroMedidor: numeroMedidorConfirmado,
         lecturaActual: lecturaActualNum,
         fechaLectura,
+        periodo: periodoConsumoFinal,
         fotoUrl: finalFoto,
         observaciones: observaciones.trim() || undefined,
         fotoObservacionUrl: fotoObsUrl || undefined,
@@ -591,34 +754,65 @@ export const LecturasMobileView: React.FC = () => {
         justificacionAdmin: esLecturaMenor ? justificacionAdminMenor : undefined,
       });
 
-      if (isSupabaseConfigured) {
-        await db.loadFromSupabase({ force: true });
-      }
-
-      setShowWarningModal(false);
-      const msg = `Lectura guardada como ${modo.toUpperCase()} con éxito (${res.consumoM3} m³ para Medidor N° ${numeroMedidorConfirmado}).`;
-      setMensajeExito(msg);
-      setOfflineQueuedMessage(null);
-      mostrarToast('success', msg);
-      setColaOfflineCount(getLecturasOfflineQueue().length);
-      setRefreshTrigger((k) => k + 1);
-
-      // Auto avanzar tras 1.4s si fue confirmada
       if (modo === 'confirmada') {
-        clearAutoAdvanceTimer();
-        autoAdvanceTimerRef.current = setTimeout(() => {
-          setSelectedMedidorNum((prev) => {
-            const next = prev < tarifa.max_numero_medidor ? prev + 1 : prev;
-            setNumeroMedidorInput(String(next));
-            return next;
-          });
-          resetFormCampos();
-        }, 1400);
+        const facturaRes = await db.generarFacturaIndividualAsync({
+          numeroMedidor: numeroMedidorConfirmado,
+          periodoConsumo: periodoConsumoFinal,
+          periodoFacturado: periodoFacturadoFinal,
+        });
+
+        if (isSupabaseConfigured) {
+          await db.loadFromSupabase({ force: true });
+        }
+
+        const facturaPersistida = db.getFacturaPorId(facturaRes.factura.id);
+        if (!facturaPersistida) {
+          throw new Error(
+            'La lectura se registró pero la factura no se confirmó en la base de datos.'
+          );
+        }
+
+        setShowWarningModal(false);
+        setOfflineQueuedMessage(null);
+        setColaOfflineCount(getLecturasOfflineQueue().length);
+        setRefreshTrigger((k) => k + 1);
+
+        const msg = `Lectura guardada (${res.consumoM3} m³) y factura ${facturaPersistida.factura.numero_factura || ''} emitida — Medidor N° ${numeroMedidorConfirmado}.`;
+        setMensajeExito(msg);
+        setErrorTicketExito(null);
+        setLecturaConfirmadaExito({
+          lectura: res.lectura,
+          factura: facturaPersistida.factura,
+          detalles:
+            facturaPersistida.detalles.length > 0
+              ? facturaPersistida.detalles
+              : facturaRes.detalles,
+          consumoM3: res.consumoM3,
+          numeroMedidor: numeroMedidorConfirmado,
+          clienteNombre: medidorActual.clienteNombre,
+          ticketImpreso: false,
+          mostrarConfirmacionSiguiente: false,
+        });
+      } else {
+        if (isSupabaseConfigured) {
+          await db.loadFromSupabase({ force: true });
+        }
+
+        setShowWarningModal(false);
+        setOfflineQueuedMessage(null);
+        setColaOfflineCount(getLecturasOfflineQueue().length);
+        setRefreshTrigger((k) => k + 1);
+
+        const msg = `Lectura guardada como BORRADOR con éxito (${res.consumoM3} m³ para Medidor N° ${numeroMedidorConfirmado}).`;
+        setMensajeExito(msg);
+        mostrarToast('success', msg);
       }
     } catch (err: any) {
       const pendientes = getLecturasOfflineQueue().length;
       setColaOfflineCount(pendientes);
-      const errMsg = err?.message || 'Error al guardar la lectura.';
+      setLecturaConfirmadaExito(null);
+      const errMsg =
+        err?.message || 'Error al guardar la lectura o emitir la factura en Supabase.';
       if (err?.queuedOffline === true) {
         setErrorValidacion(null);
         setOfflineQueuedMessage(errMsg);
@@ -626,7 +820,6 @@ export const LecturasMobileView: React.FC = () => {
         setErrorValidacion(errMsg);
       }
       mostrarToast('error', errMsg);
-      // NO cerrar el modal ni limpiar el formulario para permitir reintento
     } finally {
       setGuardandoLectura(false);
     }
@@ -805,7 +998,7 @@ export const LecturasMobileView: React.FC = () => {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg border text-xs font-bold flex items-center gap-2.5 ${
+          className={`fixed bottom-5 right-5 z-[60] max-w-sm px-4 py-3 rounded-xl shadow-lg border text-xs font-bold flex items-center gap-2.5 ${
             toast.tipo === 'success'
               ? 'bg-emerald-900 text-white border-emerald-700'
               : 'bg-red-900 text-white border-red-700'
@@ -1014,9 +1207,76 @@ export const LecturasMobileView: React.FC = () => {
                 <input
                   type="date"
                   value={fechaLectura}
-                  onChange={(e) => setFechaLectura(e.target.value)}
+                  onChange={(e) => {
+                    const nuevaFecha = e.target.value;
+                    setFechaLectura(nuevaFecha);
+                    if (/^\d{4}-(0[1-9]|1[0-2])-\d{2}$/.test(nuevaFecha)) {
+                      const mesFecha = nuevaFecha.slice(0, 7);
+                      if (!periodoConsumoEditado) {
+                        setPeriodoConsumo(mesFecha);
+                        if (!periodoFacturadoEditado) {
+                          setPeriodoFacturado(calcularPeriodoSiguiente(mesFecha));
+                        }
+                      }
+                    }
+                  }}
                   className="px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-800 focus:outline-hidden focus:border-blue-600"
                 />
+              </div>
+
+              {/* Períodos Editables de Consumo y Facturación */}
+              <div className="bg-stone-50 p-3.5 rounded-xl border border-stone-200 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-stone-700 flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-blue-600" />
+                    <span>Períodos</span>
+                  </span>
+                  <span className="text-[11px] text-stone-500 font-medium">
+                    Ajustable antes de confirmar
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label
+                      htmlFor="periodo-consumo-input"
+                      className="block text-[11px] font-bold text-stone-600 mb-1"
+                    >
+                      Período de Consumo
+                    </label>
+                    <input
+                      id="periodo-consumo-input"
+                      type="month"
+                      value={periodoConsumo}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPeriodoConsumo(val);
+                        setPeriodoConsumoEditado(true);
+                        if (!periodoFacturadoEditado && /^\d{4}-(0[1-9]|1[0-2])$/.test(val)) {
+                          setPeriodoFacturado(calcularPeriodoSiguiente(val));
+                        }
+                      }}
+                      className="w-full px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-800 focus:outline-hidden focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="periodo-facturado-input"
+                      className="block text-[11px] font-bold text-stone-600 mb-1"
+                    >
+                      Período Facturado
+                    </label>
+                    <input
+                      id="periodo-facturado-input"
+                      type="month"
+                      value={periodoFacturado}
+                      onChange={(e) => {
+                        setPeriodoFacturado(e.target.value);
+                        setPeriodoFacturadoEditado(true);
+                      }}
+                      className="w-full px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-semibold text-stone-800 focus:outline-hidden focus:border-blue-600"
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* Comparativa de Lecturas con Cálculo Automático */}
@@ -1543,6 +1803,113 @@ export const LecturasMobileView: React.FC = () => {
               </div>
             </div>
           )}
+          {/* Modal de Éxito tras Confirmar Lectura: Imprimir Ticket 80mm o Avanzar */}
+          {lecturaConfirmadaExito && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="modal-lectura-exito-title"
+              className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4"
+            >
+              <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 border-2 border-emerald-500">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="p-2.5 bg-emerald-100 rounded-xl shrink-0">
+                      <CheckCircle2 className="w-7 h-7 text-emerald-600" />
+                    </div>
+                    <div>
+                      <h3
+                        id="modal-lectura-exito-title"
+                        className="font-black text-lg text-stone-900"
+                      >
+                        Lectura guardada ({lecturaConfirmadaExito.consumoM3} m³)
+                      </h3>
+                      <p className="text-xs text-stone-600 font-semibold mt-0.5">
+                        Medidor N° {lecturaConfirmadaExito.numeroMedidor} •{' '}
+                        {lecturaConfirmadaExito.clienteNombre}
+                      </p>
+                      <p className="text-[11px] text-stone-500 font-mono">
+                        Consumo: {lecturaConfirmadaExito.factura.periodo_consumo || lecturaConfirmadaExito.lectura.periodo} • Facturado: {lecturaConfirmadaExito.factura.periodo_facturado} • Lectura:{' '}
+                        {lecturaConfirmadaExito.lectura.lectura_anterior} →{' '}
+                        {lecturaConfirmadaExito.lectura.lectura_actual} m³
+                      </p>
+                      <p className="text-[11px] text-emerald-700 font-bold mt-0.5">
+                        Factura {lecturaConfirmadaExito.factura.numero_factura || lecturaConfirmadaExito.factura.id} • Total:{' '}
+                        {Number(lecturaConfirmadaExito.factura.total || 0).toLocaleString('es-PY')} Gs.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Cerrar confirmación"
+                    onClick={() => setLecturaConfirmadaExito(null)}
+                    className="p-1 text-stone-400 hover:text-stone-700 rounded-lg"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {lecturaConfirmadaExito.mostrarConfirmacionSiguiente && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-900 font-bold flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      Ticket de 80mm generado. ¿Querés avanzar al siguiente medidor?
+                    </span>
+                  </div>
+                )}
+
+                {errorTicketExito && (
+                  <div className="p-3 bg-red-50 border border-red-300 rounded-xl text-xs text-red-900 font-bold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{errorTicketExito}</span>
+                  </div>
+                )}
+
+                <div className="space-y-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={imprimiendoTicketExito}
+                    onClick={handleImprimirTicketExito}
+                    className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:opacity-50 text-white font-black text-sm rounded-xl shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {imprimiendoTicketExito ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Printer className="w-5 h-5" />
+                    )}
+                    <span>
+                      {imprimiendoTicketExito
+                        ? 'Generando ticket...'
+                        : 'Imprimir Ticket 80mm'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAvanzarSiguienteMedidorDesdeExito}
+                    className={`w-full py-3.5 px-4 font-black text-sm rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                      lecturaConfirmadaExito.mostrarConfirmacionSiguiente
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md'
+                        : 'bg-stone-900 hover:bg-stone-800 text-white'
+                    }`}
+                  >
+                    <span>Siguiente Medidor</span>
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="text-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setLecturaConfirmadaExito(null)}
+                    className="text-xs font-semibold text-stone-500 hover:text-stone-800 underline cursor-pointer"
+                  >
+                    Permanecer en este medidor
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1790,7 +2157,7 @@ export const LecturasMobileView: React.FC = () => {
                                   disabled={generatingBoletaId === lec.factura_id}
                                   onClick={() => handleDescargarBoleta(lec.factura_id!, lec.numero_medidor, lec.periodo)}
                                   className="flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer disabled:opacity-50"
-                                  title="Ver y descargar boleta oficial en PDF"
+                                  title="Ver y descargar boleta en ticket térmico 80mm"
                                 >
                                   {generatingBoletaId === lec.factura_id ? (
                                     <Loader2 className="w-3 h-3 animate-spin text-blue-600" />

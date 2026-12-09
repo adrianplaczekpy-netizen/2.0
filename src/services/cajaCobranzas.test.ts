@@ -5,7 +5,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { db } from './database';
+import { AuthProvider } from '../context/AuthContext';
+import { CajaCobranzasView } from '../components/CajaCobranzasView';
 
 const CLIENTE_ID = '11111111-1111-4111-8111-111111111111';
 const MEDIDOR_ID = '22222222-2222-4222-8222-222222222222';
@@ -14,12 +20,15 @@ const FACTURA_ID = '44444444-4444-4444-8444-444444444444';
 
 function createCajaSupabaseMock(options?: {
   failPagoInsert?: string | null;
+  failDetalleRls?: boolean;
   medidorEstadoInicial?: 'activo' | 'moroso' | 'pendiente_corte' | 'cortado';
   facturaEstadoInicial?: 'pendiente' | 'vencida';
   facturaTotal?: number;
 }) {
   const totalInicial = options?.facturaTotal ?? 55080;
   let failPagoInsert = options?.failPagoInsert ?? null;
+  const failDetalleRls = Boolean(options?.failDetalleRls);
+  const rpcCalls: { fn: string; args: any }[] = [];
 
   const tables: Record<string, any[]> = {
     tarifas: [
@@ -129,13 +138,22 @@ function createCajaSupabaseMock(options?: {
   };
 
   const makeBuilder = (tableName: string) => {
-    let op: 'select' | 'insert' | 'update' = 'select';
+    let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
     let payload: any = null;
     let isSingle = false;
     const filters: { col: string; val: any }[] = [];
 
     const execute = async () => {
       if (op === 'insert') {
+        if (tableName === 'detalle_factura' && failDetalleRls) {
+          return {
+            data: null,
+            error: {
+              code: '42501',
+              message: 'new row violates row-level security policy for table "detalle_factura"',
+            },
+          };
+        }
         if (tableName === 'pagos' && failPagoInsert) {
           return { data: null, error: { message: failPagoInsert } };
         }
@@ -159,6 +177,13 @@ function createCajaSupabaseMock(options?: {
         return { data: isSingle ? matched[0] ?? null : matched, error: null };
       }
 
+      if (op === 'delete') {
+        tables[tableName] = tables[tableName].filter(
+          (row) => !filters.every((f) => row[f.col] === f.val)
+        );
+        return { data: null, error: null };
+      }
+
       let rows = [...(tables[tableName] || [])];
       if (filters.length > 0) {
         rows = rows.filter((row) => filters.every((f) => row[f.col] === f.val));
@@ -178,6 +203,10 @@ function createCajaSupabaseMock(options?: {
       update(data: any) {
         op = 'update';
         payload = data;
+        return builder;
+      },
+      delete() {
+        op = 'delete';
         return builder;
       },
       eq(col: string, val: any) {
@@ -203,6 +232,7 @@ function createCajaSupabaseMock(options?: {
 
   return {
     tables,
+    rpcCalls,
     setFailPagoInsert(msg: string | null) {
       failPagoInsert = msg;
     },
@@ -219,6 +249,39 @@ function createCajaSupabaseMock(options?: {
       },
       from(tableName: string) {
         return makeBuilder(tableName);
+      },
+      async rpc(fnName: string, args: any) {
+        rpcCalls.push({ fn: fnName, args });
+        if (fnName === 'aplicar_mora_dinamica_factura') {
+          const factura = tables.facturas.find((f) => f.id === args.p_factura_id);
+          if (!factura) {
+            return { data: null, error: { message: 'Factura no encontrada' } };
+          }
+          const detsFactura = tables.detalle_factura.filter((d) => d.factura_id === factura.id);
+          const tieneDeudaAnt = detsFactura.some(
+            (d) => d.concepto === 'deuda_anterior' && Number(d.monto) > 0
+          );
+          const yaTiene = detsFactura.some((d) => {
+            if (d.concepto !== 'mora' || Number(d.monto) <= 0) return false;
+            const desc = String(d.descripcion || '');
+            if (/vencimiento|pago fuera de t[eé]rmino/i.test(desc)) return true;
+            if (/\bboletas?\b|acumulada/i.test(desc)) return false;
+            return !tieneDeudaAnt;
+          });
+          if (!yaTiene) {
+            tables.detalle_factura.push({
+              id: `rpc-det-${tables.detalle_factura.length + 1}`,
+              factura_id: factura.id,
+              concepto: 'mora',
+              descripcion: args.p_descripcion || 'Recargo por mora (pago fuera de término)',
+              monto: args.p_monto_mora,
+            });
+            factura.total = Number(factura.total) + Number(args.p_monto_mora);
+            factura.saldo_pendiente = Number(factura.saldo_pendiente) + Number(args.p_monto_mora);
+          }
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
       },
     },
   };
@@ -349,3 +412,247 @@ test('4. Recargar la app después de un cobro (clearData + loadFromSupabase) →
   assert.equal(db.getPagosPorFactura(FACTURA_ID).length, 1);
   assert.equal(db.getPagosPorFactura(FACTURA_ID)[0].monto, 25000);
 });
+
+test('5. Cobro con mora dinámica → inserta concepto mora en detalle_factura, actualiza total y paga saldo completo', async () => {
+  db.clearData();
+  const mock = createCajaSupabaseMock({
+    facturaTotal: 55080,
+    facturaEstadoInicial: 'vencida',
+    medidorEstadoInicial: 'moroso',
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const res = await db.registrarCobroAsync({
+    facturaId: FACTURA_ID,
+    monto: 58080,
+    metodoPago: 'efectivo',
+    fechaPago: '2026-12-05',
+    cobradorId: CAJERO_ID,
+    cobradorNombre: 'Lic. Ramona Benítez',
+    aplicarMoraDinamica: true,
+    moraDinamica: 3000,
+    fechaReferencia: '2026-12-05',
+    clientOverride: mock.client,
+  });
+
+  assert.equal(res.saldoRestante, 0);
+  assert.equal(res.factura?.total, 58080);
+  assert.equal(res.factura?.monto_pagado, 58080);
+  assert.equal(res.factura?.estado, 'pagada');
+  assert.equal(res.estadoMedidorActualizado, 'activo');
+
+  // Persistencia en Supabase
+  assert.equal(mock.tables.detalle_factura.length, 1);
+  assert.equal(mock.tables.detalle_factura[0].concepto, 'mora');
+  assert.equal(mock.tables.detalle_factura[0].descripcion, 'Recargo por mora (vencimiento 2026-11)');
+  assert.equal(mock.tables.detalle_factura[0].monto, 3000);
+  assert.equal(mock.tables.facturas[0].total, 58080);
+  assert.equal(mock.tables.facturas[0].saldo_pendiente, 0);
+  assert.equal(mock.tables.facturas[0].monto_pagado, 58080);
+  assert.equal(mock.tables.pagos[0].monto, 58080);
+});
+
+test('6. Si falla el insert de pagos tras aplicar mora dinámica → revierte detalle_factura y total de factura', async () => {
+  db.clearData();
+  const mock = createCajaSupabaseMock({
+    facturaTotal: 55080,
+    facturaEstadoInicial: 'vencida',
+    medidorEstadoInicial: 'moroso',
+    failPagoInsert: 'duplicate key value violates unique constraint',
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  await assert.rejects(
+    () =>
+      db.registrarCobroAsync({
+        facturaId: FACTURA_ID,
+        monto: 58080,
+        metodoPago: 'efectivo',
+        fechaPago: '2026-12-05',
+        cobradorId: CAJERO_ID,
+        aplicarMoraDinamica: true,
+        moraDinamica: 3000,
+        fechaReferencia: '2026-12-05',
+        clientOverride: mock.client,
+      }),
+    /Error registrando pago en Supabase/
+  );
+
+  assert.equal(mock.tables.detalle_factura.length, 0);
+  assert.equal(mock.tables.facturas[0].total, 55080);
+  assert.equal(mock.tables.facturas[0].saldo_pendiente, 55080);
+  assert.equal(db.getFacturaPorId(FACTURA_ID)?.factura.total, 55080);
+  assert.equal(db.getFacturaPorId(FACTURA_ID)?.detalles.length, 0);
+});
+
+test('7. Cobrador con RLS en detalle_factura usa fallback RPC aplicar_mora_dinamica_factura y completa el cobro', async () => {
+  db.clearData();
+  const mock = createCajaSupabaseMock({
+    facturaTotal: 55080,
+    facturaEstadoInicial: 'vencida',
+    medidorEstadoInicial: 'moroso',
+    failDetalleRls: true,
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const res = await db.registrarCobroAsync({
+    facturaId: FACTURA_ID,
+    monto: 58080,
+    metodoPago: 'transferencia',
+    fechaPago: '2026-12-05',
+    cobradorId: CAJERO_ID,
+    aplicarMoraDinamica: true,
+    moraDinamica: 3000,
+    fechaReferencia: '2026-12-05',
+    clientOverride: mock.client,
+  });
+
+  assert.equal(mock.rpcCalls.length, 1);
+  assert.equal(mock.rpcCalls[0].fn, 'aplicar_mora_dinamica_factura');
+  assert.equal(res.factura?.total, 58080);
+  assert.equal(res.saldoRestante, 0);
+  assert.equal(mock.tables.detalle_factura.length, 1);
+  assert.equal(mock.tables.facturas[0].estado, 'pagada');
+});
+
+test('8. Medidor 530 con mora de Octubre en boleta de Noviembre → RPC de cobrador aplica mora de Noviembre (+3.000 Gs.) en Diciembre', async () => {
+  db.clearData();
+  const mock = createCajaSupabaseMock({
+    facturaTotal: 77234,
+    facturaEstadoInicial: 'vencida',
+    medidorEstadoInicial: 'moroso',
+    failDetalleRls: true,
+  });
+
+  // Simular detalle consolidado de Noviembre que ya trae deuda y mora de Octubre
+  mock.tables.detalle_factura.push(
+    {
+      id: 'det-cons',
+      factura_id: FACTURA_ID,
+      concepto: 'consumo_agua',
+      descripcion: 'Consumo de agua (mínimo 9 m³)',
+      monto: 36000,
+    },
+    {
+      id: 'det-deuda-oct',
+      factura_id: FACTURA_ID,
+      concepto: 'deuda_anterior',
+      descripcion: 'Deuda anterior (período 2026-10)',
+      monto: 36720,
+    },
+    {
+      id: 'det-mora-oct',
+      factura_id: FACTURA_ID,
+      concepto: 'mora',
+      descripcion: 'Recargo por mora (1 boleta × 3.000)',
+      monto: 3000,
+    },
+    {
+      id: 'det-erssan',
+      factura_id: FACTURA_ID,
+      concepto: 'erssan',
+      descripcion: 'ERSSAN 2%',
+      monto: 1514,
+    }
+  );
+
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const res = await db.registrarCobroAsync({
+    facturaId: FACTURA_ID,
+    monto: 80234,
+    metodoPago: 'efectivo',
+    fechaPago: '2026-12-09',
+    cobradorId: CAJERO_ID,
+    aplicarMoraDinamica: true,
+    moraDinamica: 3000,
+    fechaReferencia: '2026-12-09',
+    clientOverride: mock.client,
+  });
+
+  assert.equal(mock.rpcCalls.length, 1);
+  assert.equal(mock.rpcCalls[0].args.p_descripcion, 'Recargo por mora (vencimiento 2026-11)');
+  assert.equal(res.factura?.total, 80234);
+  assert.equal(res.saldoRestante, 0);
+  assert.equal(mock.tables.facturas[0].estado, 'pagada');
+  const morasPersistidas = mock.tables.detalle_factura.filter((d) => d.concepto === 'mora');
+  assert.equal(morasPersistidas.length, 2);
+  assert.ok(morasPersistidas.some((d) => d.descripcion === 'Recargo por mora (vencimiento 2026-11)'));
+});
+
+test('9. Navegación Medidores -> Cobrar -> CajaCobranzasView selecciona automáticamente el medidor indicado (ej. Medidor 157)', () => {
+  db.clearData();
+
+  const cli4 = db.agregarCliente({
+    nombre_completo: 'Titular Medidor Cuatro',
+    documento: '4004004',
+    direccion: 'Zona Centro 4',
+    telefono: '0981000004',
+    email: 'm4@example.com',
+  });
+  db.agregarMedidor({
+    cliente_id: cli4.id,
+    numero_medidor: 4,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Zona Centro 4',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+
+  const cli157 = db.agregarCliente({
+    nombre_completo: 'Titular Medidor Ciento Cincuenta y Siete',
+    documento: '1571571',
+    direccion: 'Zona San Gabriel 157',
+    telefono: '0981000157',
+    email: 'm157@example.com',
+  });
+  const med157 = db.agregarMedidor({
+    cliente_id: cli157.id,
+    numero_medidor: 157,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Zona San Gabriel 157',
+    zona: 'SAN GABRIEL',
+    latitud: -25.391,
+    longitud: -57.381,
+    estado: 'moroso',
+  });
+
+  // Sin initialMedidorId: muestra el primero disponible (Medidor N° 4)
+  const htmlSinId = renderToStaticMarkup(
+    React.createElement(AuthProvider, null, React.createElement(CajaCobranzasView))
+  );
+  assert.ok(htmlSinId.includes('Medidor N° 4'));
+  assert.ok(htmlSinId.includes('Titular Medidor Cuatro'));
+
+  // Con initialMedidorId = med157.id: abre directamente en Medidor N° 157 y filtra buscador a "157"
+  const htmlConId = renderToStaticMarkup(
+    React.createElement(
+      AuthProvider,
+      null,
+      React.createElement(CajaCobranzasView, {
+        initialMedidorId: med157.id,
+        onClearInitialMedidor: () => {},
+      })
+    )
+  );
+  assert.ok(htmlConId.includes('Medidor N° 157'));
+  assert.ok(htmlConId.includes('Titular Medidor Ciento Cincuenta y Siete'));
+  assert.ok(htmlConId.includes('value="157"'));
+  assert.ok(!htmlConId.includes('Titular Medidor Cuatro'));
+
+  // Verificar cableado completo en App.tsx, MedidoresView.tsx y CajaCobranzasView.tsx
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const medSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MedidoresView.tsx'), 'utf8');
+  const cajaSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/CajaCobranzasView.tsx'), 'utf8');
+  assert.match(appSrc, /medidorIdParaCobrar/);
+  assert.match(appSrc, /setMedidorIdParaCobrar\(medidorId\)/);
+  assert.match(appSrc, /initialMedidorId=\{medidorIdParaCobrar\}/);
+  assert.match(appSrc, /onClearInitialMedidor=/);
+  assert.match(medSrc, /onGoToCaja\(m\.id\)/);
+  assert.match(cajaSrc, /onClearInitialMedidor\?\.\(\)/);
+});
+
+
+

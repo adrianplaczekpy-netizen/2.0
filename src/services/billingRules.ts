@@ -517,9 +517,18 @@ export function calcularDeudaYMoraConsolidadaPeriodoN(params: {
     };
   }
 
+  const tieneMoraPagoFueraDeTermino = (facturaAnterior.detalles || []).some(
+    (d) =>
+      d.concepto === 'mora' &&
+      Number(d.monto) > 0 &&
+      /vencimiento|pago fuera de t[eé]rmino/i.test(d.descripcion || '')
+  );
   const moraAnterior = obtenerMoraDeFactura(facturaAnterior);
   const deudaAnteriorMonto = Math.max(0, saldoPendienteAnterior - moraAnterior);
-  const moraNueva = esFacturaVencida(facturaAnterior, fechaRef) ? tarifa.monto_mora_fijo : 0;
+  const moraNueva =
+    esFacturaVencida(facturaAnterior, fechaRef) && !tieneMoraPagoFueraDeTermino
+      ? tarifa.monto_mora_fijo
+      : 0;
   const montoMora = tieneMoraCongelada ? Number(params.moraCongelada) : moraAnterior + moraNueva;
   const cantMorasAcumuladas =
     tarifa.monto_mora_fijo > 0 ? Math.round(montoMora / tarifa.monto_mora_fijo) : 0;

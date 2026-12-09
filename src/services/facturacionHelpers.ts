@@ -526,33 +526,49 @@ export function validarSolicitudFacturaIndividual(params: {
 }
 
 /**
- * Cuenta cuántas facturas anteriores del mismo medidor están en estado `'vencida'` o `'refinanciada'`
- * (o `'pendiente'` con `fecha_vencimiento` ya pasada) y tienen un `periodo_facturado`
- * estrictamente menor al de la factura actual.
+ * Cuenta cuántas boletas anteriores consecutivas adeuda el medidor retrocediendo desde el
+ * período inmediatamente anterior al de `facturaActual`:
+ * - Ordena las facturas anteriores por `periodo_facturado` descendente.
+ * - Si encuentra `'anulada'`, la ignora (`continue`) y sigue buscando hacia atrás.
+ * - Si encuentra `'pagada'`, detiene el bucle (`break`) porque el cliente se puso al día.
+ * - Si encuentra `'vencida'`, `'pendiente'` o `'refinanciada'`, suma 1 y continúa hacia atrás.
  */
 export function contarBoletasVencidasAnteriores(
   facturasDelMedidor:
-    | Pick<Factura, 'id' | 'estado' | 'periodo_facturado' | 'fecha_vencimiento'>[]
+    | Pick<Factura, 'id' | 'estado' | 'periodo_facturado' | 'fecha_vencimiento' | 'saldo_pendiente' | 'saldo'>[]
     | null
     | undefined,
   facturaActual: Pick<Factura, 'id' | 'periodo_facturado'>,
-  fechaReferencia: Date = new Date()
+  _fechaReferencia: Date = new Date()
 ): number {
   if (!facturasDelMedidor || facturasDelMedidor.length === 0) return 0;
   const periodoActual = (facturaActual.periodo_facturado || '').trim();
   if (!periodoActual) return 0;
-  const hoyIso = fechaReferencia.toISOString().slice(0, 10);
 
-  return facturasDelMedidor.filter((f) => {
-    if (f.id === facturaActual.id) return false;
-    const periodoF = (f.periodo_facturado || '').trim();
-    if (!periodoF || periodoF >= periodoActual) return false;
-    if (f.estado === 'vencida' || f.estado === 'refinanciada') return true;
-    if (f.estado === 'pendiente' && f.fecha_vencimiento) {
-      return String(f.fecha_vencimiento).slice(0, 10) < hoyIso;
+  const facturasOrdenadas = [...facturasDelMedidor]
+    .filter((f) => {
+      if (f.id === facturaActual.id) return false;
+      const periodoF = (f.periodo_facturado || '').trim();
+      return Boolean(periodoF) && periodoF < periodoActual;
+    })
+    .sort((a, b) =>
+      (b.periodo_facturado || '').trim().localeCompare((a.periodo_facturado || '').trim())
+    );
+
+  let contador = 0;
+  for (const f of facturasOrdenadas) {
+    if (f.estado === 'anulada') {
+      continue; // Ignorar anuladas y seguir buscando hacia atrás
     }
-    return false;
-  }).length;
+    if (f.estado === 'pagada') {
+      break; // Si encontramos una pagada real, el cliente se puso al día
+    }
+    if (f.estado === 'vencida' || f.estado === 'pendiente' || f.estado === 'refinanciada') {
+      contador += 1;
+    }
+  }
+
+  return contador;
 }
 
 export interface PlanCuotaConexionInput {
@@ -915,4 +931,166 @@ export function coincideFiltroTipoPago(
     return !pago.esPersonalizado && tipoComprobante !== 'recibo_sin_valor_fiscal';
   }
   return true;
+}
+
+export const DESCRIPCION_MORA_PAGO_FUERA_TERMINO = 'Recargo por mora (pago fuera de término)';
+
+const MESES_NOMBRE_ES = [
+  'Enero',
+  'Febrero',
+  'Marzo',
+  'Abril',
+  'Mayo',
+  'Junio',
+  'Julio',
+  'Agosto',
+  'Septiembre',
+  'Octubre',
+  'Noviembre',
+  'Diciembre',
+] as const;
+
+export function generarDescripcionMoraVencimiento(
+  factura?: Pick<Factura, 'fecha_vencimiento'> & Partial<Pick<Factura, 'periodo_facturado'>> | null
+): string {
+  const periodo =
+    (factura?.periodo_facturado || '').trim() ||
+    (factura?.fecha_vencimiento ? String(factura.fecha_vencimiento).slice(0, 7) : '');
+  return periodo
+    ? `Recargo por mora (vencimiento ${periodo})`
+    : DESCRIPCION_MORA_PAGO_FUERA_TERMINO;
+}
+
+/**
+ * Determina si una línea de detalle_factura corresponde a la mora dinámica por atraso propio
+ * de ESTA factura (aplicada al cobro), distinguiéndola de moras heredadas/consolidadas
+ * de boletas anteriores (ej. "Recargo por mora (1 boleta × 3.000)").
+ */
+export function esMoraAplicadaAlCobro(
+  detalle: Pick<DetalleFactura, 'concepto' | 'descripcion' | 'monto'>,
+  detallesFactura?: Pick<DetalleFactura, 'concepto' | 'descripcion' | 'monto'>[]
+): boolean {
+  if (detalle.concepto !== 'mora' || Number(detalle.monto) <= 0) return false;
+  const desc = (detalle.descripcion || '').trim();
+  if (/vencimiento|pago fuera de t[eé]rmino/i.test(desc)) return true;
+  if (/\bboletas?\b|acumulada/i.test(desc)) return false;
+  const tieneDeudaAnterior = (detallesFactura || []).some(
+    (d) => d.concepto === 'deuda_anterior' && Number(d.monto) > 0
+  );
+  return !tieneDeudaAnterior;
+}
+
+export interface MoraDinamicaCobroInfo {
+  aplicaMora: boolean;
+  montoMora: number;
+  saldoOriginal: number;
+  totalConMora: number;
+  estaVencidaPorFecha: boolean;
+  yaTieneMoraEnDetalles: boolean;
+  mesesAtraso: number;
+  morasExistentes: number;
+  totalMoras: number;
+  mesCobroNombre: string;
+  etiquetaMoraModal: string;
+  descripcionDetalleMora: string;
+}
+
+/**
+ * Calcula la mora dinámica al momento del cobro para facturas pendientes o vencidas
+ * cuya fecha_vencimiento sea menor a la fecha actual.
+ * - Si la factura ya incluye moras consolidadas de períodos anteriores (ej. Medidor 530 con
+ *   mora de octubre dentro de la boleta de noviembre), suma la nueva mora correspondiente
+ *   al atraso propio de esta boleta (Total Moras = moras_existentes + 1).
+ * - Si ya se aplicó la mora por vencimiento de esta misma boleta en un cobro previo, no duplica.
+ */
+export function calcularMoraDinamicaAlCobro(params: {
+  factura: Pick<
+    Factura,
+    'estado' | 'fecha_vencimiento' | 'total' | 'saldo_pendiente' | 'saldo' | 'monto_pagado' | 'detalles'
+  > &
+    Partial<Pick<Factura, 'periodo_facturado'>>;
+  detalles?: DetalleFactura[] | null;
+  montoMoraFijo?: number;
+  fechaReferencia?: string | Date;
+}): MoraDinamicaCobroInfo {
+  const { factura } = params;
+  const saldoOriginal =
+    factura.estado === 'pagada' || factura.estado === 'anulada' || factura.estado === 'refinanciada'
+      ? 0
+      : Math.max(
+          0,
+          factura.saldo_pendiente !== undefined && factura.saldo_pendiente !== null
+            ? Number(factura.saldo_pendiente)
+            : factura.saldo !== undefined && factura.saldo !== null
+              ? Number(factura.saldo)
+              : Number(factura.total || 0)
+        );
+
+  const detallesLista = params.detalles ?? factura.detalles ?? [];
+  const montoMoraFijo = Math.max(0, Math.round(Number(params.montoMoraFijo) || 0));
+
+  const morasExistentes = detallesLista
+    .filter((d) => d.concepto === 'mora' && Number(d.monto) > 0)
+    .reduce(
+      (acc, d) =>
+        acc + (montoMoraFijo > 0 ? Math.max(1, Math.round(Number(d.monto) / montoMoraFijo)) : 1),
+      0
+    );
+
+  const yaTieneMoraEnDetalles = detallesLista.some((d) =>
+    esMoraAplicadaAlCobro(d, detallesLista)
+  );
+
+  const hoyIso =
+    typeof params.fechaReferencia === 'string'
+      ? params.fechaReferencia.slice(0, 10)
+      : (params.fechaReferencia || new Date()).toISOString().slice(0, 10);
+
+  const vencIso = factura.fecha_vencimiento
+    ? String(factura.fecha_vencimiento).slice(0, 10)
+    : '';
+  const estadoElegible = factura.estado === 'pendiente' || factura.estado === 'vencida';
+  const estaVencidaPorFecha = Boolean(vencIso) && vencIso < hoyIso;
+
+  let mesesAtraso = 0;
+  if (estaVencidaPorFecha && /^\d{4}-\d{2}/.test(hoyIso) && /^\d{4}-\d{2}/.test(vencIso)) {
+    const [hoyY, hoyM] = hoyIso.split('-').map(Number);
+    const [venY, venM] = vencIso.split('-').map(Number);
+    mesesAtraso = Math.max(1, (hoyY - venY) * 12 + (hoyM - venM));
+  } else if (estaVencidaPorFecha) {
+    mesesAtraso = 1;
+  }
+
+  const mesIdx = /^\d{4}-\d{2}/.test(hoyIso) ? Number(hoyIso.slice(5, 7)) - 1 : -1;
+  const mesCobroNombre = mesIdx >= 0 && mesIdx < MESES_NOMBRE_ES.length ? MESES_NOMBRE_ES[mesIdx] : '';
+  const etiquetaMoraModal = mesCobroNombre
+    ? `Recargo por Mora (vencida en ${mesCobroNombre}):`
+    : 'Recargo por Mora (vencida):';
+  const descripcionDetalleMora = generarDescripcionMoraVencimiento(factura);
+
+  const aplicaMora =
+    estadoElegible &&
+    estaVencidaPorFecha &&
+    saldoOriginal > 0 &&
+    !yaTieneMoraEnDetalles &&
+    montoMoraFijo > 0;
+
+  const montoMora = aplicaMora ? montoMoraFijo : 0;
+  const totalMoras = aplicaMora ? morasExistentes + 1 : morasExistentes;
+  const totalConMora = saldoOriginal + montoMora;
+
+  return {
+    aplicaMora,
+    montoMora,
+    saldoOriginal,
+    totalConMora,
+    estaVencidaPorFecha,
+    yaTieneMoraEnDetalles,
+    mesesAtraso,
+    morasExistentes,
+    totalMoras,
+    mesCobroNombre,
+    etiquetaMoraModal,
+    descripcionDetalleMora,
+  };
 }

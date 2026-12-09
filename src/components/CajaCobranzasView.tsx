@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { formatGs } from '../services/billingRules';
+import { calcularMoraDinamicaAlCobro } from '../services/facturacionHelpers';
 import { Factura, MetodoPago, TipoComprobantePago } from '../types';
 import {
   descargarPdfDocumento,
@@ -32,11 +33,38 @@ import {
 } from 'lucide-react';
 import { ModalRegistrarReconexion } from './ModalRegistrarReconexion';
 
-export const CajaCobranzasView: React.FC = () => {
+export interface CajaCobranzasViewProps {
+  initialMedidorId?: string | null;
+  onClearInitialMedidor?: () => void;
+}
+
+export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
+  initialMedidorId = null,
+  onClearInitialMedidor,
+}) => {
   const { user } = useAuth();
-  const [searchTerm, setSearchTerm] = useState('');
-  const [selectedMedidorId, setSelectedMedidorId] = useState<string | null>(null);
+  const [searchTerm, setSearchTerm] = useState(() => {
+    if (!initialMedidorId) return '';
+    const detalle = db.getMedidorDetalle(initialMedidorId);
+    return detalle?.medidor ? String(detalle.medidor.numero_medidor) : '';
+  });
+  const [selectedMedidorId, setSelectedMedidorId] = useState<string | null>(initialMedidorId);
   const [metodoPago, setMetodoPago] = useState<MetodoPago>('efectivo');
+
+  useEffect(() => {
+    if (!initialMedidorId) return;
+    const detalle = db.getMedidorDetalle(initialMedidorId);
+    if (detalle?.medidor) {
+      setSelectedMedidorId(detalle.medidor.id);
+      setSearchTerm(String(detalle.medidor.numero_medidor));
+    } else {
+      setSelectedMedidorId(initialMedidorId);
+    }
+    setMensajeExito(null);
+    setComprobantePago(null);
+    setErrorCobro(null);
+    onClearInitialMedidor?.();
+  }, [initialMedidorId, onClearInitialMedidor]);
 
   // Modal para cobro total, parcial o concepto personalizado
   const [modalCobroFactura, setModalCobroFactura] = useState<Factura | null>(null);
@@ -96,10 +124,19 @@ export const CajaCobranzasView: React.FC = () => {
     ? db.getPagosPorMedidor(medidorActual.medidor.id)
     : [];
 
+  const obtenerInfoMoraFactura = (factura: Factura) =>
+    calcularMoraDinamicaAlCobro({
+      factura,
+      detalles: factura.detalles,
+      montoMoraFijo: db.getTarifasVigentes().monto_mora_fijo,
+    });
+
+  const moraDinamicaCobro = modalCobroFactura ? obtenerInfoMoraFactura(modalCobroFactura) : null;
+
   const abrirModalCobro = (factura: Factura) => {
-    const saldo = obtenerSaldoFactura(factura);
+    const infoMora = obtenerInfoMoraFactura(factura);
     setModalCobroFactura(factura);
-    setMontoACobrarInput(String(saldo));
+    setMontoACobrarInput(String(infoMora.totalConMora));
     setTipoComprobante('factura_legal');
     setEsConceptoPersonalizado(false);
     setConceptoPersonalizado('');
@@ -120,6 +157,8 @@ export const CajaCobranzasView: React.FC = () => {
 
     setErrorCobro(null);
     const saldo = obtenerSaldoFactura(modalCobroFactura);
+    const infoMora = obtenerInfoMoraFactura(modalCobroFactura);
+    const totalAPagar = infoMora.totalConMora;
     let montoNum: number;
 
     if (esConceptoPersonalizado) {
@@ -138,9 +177,9 @@ export const CajaCobranzasView: React.FC = () => {
         setErrorCobro('El monto a cobrar debe ser mayor a 0 Gs.');
         return;
       }
-      if (montoNum > saldo) {
+      if (montoNum > totalAPagar) {
         setErrorCobro(
-          `El monto (${formatGs(montoNum)}) no puede superar el saldo pendiente (${formatGs(saldo)}).`
+          `El monto (${formatGs(montoNum)}) no puede superar el total a pagar (${formatGs(totalAPagar)}).`
         );
         return;
       }
@@ -168,6 +207,8 @@ export const CajaCobranzasView: React.FC = () => {
         tipoComprobante: tipoComprobanteSeleccionado,
         esConceptoPersonalizado: esPersSeleccionado,
         conceptoPersonalizado: conceptoPersSeleccionado,
+        aplicarMoraDinamica: !esPersSeleccionado && infoMora.aplicaMora,
+        moraDinamica: !esPersSeleccionado ? infoMora.montoMora : 0,
       });
 
       setComprobantePago({
@@ -1086,10 +1127,20 @@ export const CajaCobranzasView: React.FC = () => {
                         {formatGs(modalCobroFactura.monto_pagado || 0)}
                       </span>
                     </div>
+                    {moraDinamicaCobro?.aplicaMora && (
+                      <div className="flex justify-between text-red-700 font-bold">
+                        <span>{moraDinamicaCobro.etiquetaMoraModal}</span>
+                        <span>+ {formatGs(moraDinamicaCobro.montoMora)}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between pt-1 border-t border-stone-200 text-sm font-black">
-                      <span>Saldo adeudado:</span>
+                      <span>Total a Pagar:</span>
                       <span className="text-red-700">
-                        {formatGs(obtenerSaldoFactura(modalCobroFactura))}
+                        {formatGs(
+                          moraDinamicaCobro
+                            ? moraDinamicaCobro.totalConMora
+                            : obtenerSaldoFactura(modalCobroFactura)
+                        )}
                       </span>
                     </div>
                   </div>
@@ -1104,8 +1155,10 @@ export const CajaCobranzasView: React.FC = () => {
                         type="button"
                         disabled={guardandoCobro}
                         onClick={() => {
-                          const saldo = obtenerSaldoFactura(modalCobroFactura);
-                          setMontoACobrarInput(String(saldo));
+                          const totalPagar = moraDinamicaCobro
+                            ? moraDinamicaCobro.totalConMora
+                            : obtenerSaldoFactura(modalCobroFactura);
+                          setMontoACobrarInput(String(totalPagar));
                         }}
                         className="flex-1 py-1.5 bg-emerald-100 hover:bg-emerald-200 disabled:opacity-40 text-emerald-900 text-xs font-bold rounded-lg border border-emerald-300 cursor-pointer"
                       >
@@ -1115,8 +1168,10 @@ export const CajaCobranzasView: React.FC = () => {
                         type="button"
                         disabled={guardandoCobro}
                         onClick={() => {
-                          const saldo = obtenerSaldoFactura(modalCobroFactura);
-                          setMontoACobrarInput(String(Math.round(saldo / 2)));
+                          const totalPagar = moraDinamicaCobro
+                            ? moraDinamicaCobro.totalConMora
+                            : obtenerSaldoFactura(modalCobroFactura);
+                          setMontoACobrarInput(String(Math.round(totalPagar / 2)));
                         }}
                         className="flex-1 py-1.5 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 text-stone-800 text-xs font-semibold rounded-lg border border-stone-300 cursor-pointer"
                       >

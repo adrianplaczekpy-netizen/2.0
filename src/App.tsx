@@ -110,6 +110,7 @@ function MainApp() {
 
   // Filtros contextuales cruzados
   const [filtroClienteParaMedidores, setFiltroClienteParaMedidores] = useState<string | null>(null);
+  const [medidorIdParaCobrar, setMedidorIdParaCobrar] = useState<string | null>(null);
 
   const handleSyncData = useCallback(async () => {
     setIsSyncing(true);
@@ -136,6 +137,15 @@ function MainApp() {
     }
   }, []);
 
+  const handleGoToCaja = useCallback((medidorId: string) => {
+    setMedidorIdParaCobrar(medidorId);
+    setCurrentTab('pagos');
+  }, []);
+
+  const handleClearMedidorParaCobrar = useCallback(() => {
+    setMedidorIdParaCobrar(null);
+  }, []);
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-stone-100 flex items-center justify-center text-xs font-bold text-stone-600">
@@ -154,10 +164,6 @@ function MainApp() {
 
   const handleGoToLectura = (medidorNum: number) => {
     setCurrentTab('lecturas');
-  };
-
-  const handleGoToCaja = (medidorId: string) => {
-    setCurrentTab('pagos');
   };
 
   const handleAgregarOtroTrabajo = (clienteId: string, medidorId?: string) => {
@@ -288,7 +294,12 @@ function MainApp() {
 
           {currentTab === 'facturacion' && <FacturacionView />}
 
-          {currentTab === 'pagos' && <CajaCobranzasView />}
+          {currentTab === 'pagos' && (
+            <CajaCobranzasView
+              initialMedidorId={medidorIdParaCobrar}
+              onClearInitialMedidor={handleClearMedidorParaCobrar}
+            />
+          )}
 
           {currentTab === 'reportes' && <ReportesView />}
 

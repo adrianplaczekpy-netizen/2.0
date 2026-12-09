@@ -48,6 +48,7 @@ import {
 import {
   calcularFacturaIndividual,
   calcularFechaVencimiento,
+  calcularNumeroCuotaPorTiempo,
   buscarLecturaConfirmadaPendienteDeFacturar,
   lecturaTieneFacturaActiva,
   ResumenFacturacionMensual,
@@ -72,6 +73,10 @@ import {
   resolverTipoComprobantePago,
   formatearDescripcionConceptoPago,
   coincideFiltroTipoPago,
+  calcularMoraDinamicaAlCobro,
+  esMoraAplicadaAlCobro,
+  generarDescripcionMoraVencimiento,
+  contarBoletasVencidasAnteriores,
 } from './facturacionHelpers';
 import { generarFotoPlaceholder } from '../utils/imageCompressor';
 import {
@@ -2142,6 +2147,7 @@ class DatabaseEngine {
       numeroMedidor: number;
       lecturaActual: number;
       fechaLectura?: string;
+      periodo?: string;
       fotoUrl: string;
       observaciones?: string;
       fotoObservacionUrl?: string;
@@ -2165,7 +2171,11 @@ class DatabaseEngine {
 
     const fechaLectura = params.fechaLectura || new Date().toISOString().split('T')[0];
     const partesFecha = fechaLectura.split('-');
-    const periodo = `${partesFecha[0]}-${partesFecha[1]}`;
+    const periodoPorFecha = `${partesFecha[0]}-${partesFecha[1]}`;
+    const periodo =
+      params.periodo && /^\d{4}-(0[1-9]|1[0-2])$/.test(params.periodo.trim())
+        ? params.periodo.trim()
+        : periodoPorFecha;
 
     const idxExistente = this.data.lecturas.findIndex(
       (l) => l.medidor_id === medidor.id && l.periodo === periodo
@@ -2217,6 +2227,7 @@ class DatabaseEngine {
           numeroMedidor: params.numeroMedidor,
           lecturaActual: params.lecturaActual,
           fechaLectura,
+          periodo,
           fotoUrl: fotoFinal,
           observaciones: params.observaciones?.trim() || undefined,
           fotoObservacionUrl: params.fotoObservacionUrl || undefined,
@@ -3548,13 +3559,13 @@ class DatabaseEngine {
         );
 
         // Planes de financiamiento activos
-        const planesActivos = (this.data.planes_financiamiento || []).filter(
-          (p) =>
-            p.medidor_id === medidor.id &&
-            p.estado === 'activo' &&
-            p.cuotas_pagadas < p.cantidad_cuotas &&
-            p.periodo_inicio <= periodo
-        );
+        const planesActivos = (this.data.planes_financiamiento || []).filter((p) => {
+          if (p.medidor_id !== medidor.id || p.estado !== 'activo' || p.periodo_inicio > periodo) {
+            return false;
+          }
+          const cuotaNum = calcularNumeroCuotaPorTiempo(p.periodo_inicio, periodo);
+          return cuotaNum !== null && cuotaNum >= 1 && cuotaNum <= p.cantidad_cuotas;
+        });
 
         const correlativo =
           Math.max(
@@ -3847,13 +3858,17 @@ class DatabaseEngine {
         c.estado === 'pendiente'
     );
 
-    const planesActivos = (this.data.planes_financiamiento || []).filter(
-      (p) =>
-        p.medidor_id === medidor.id &&
-        p.estado === 'activo' &&
-        p.cuotas_pagadas < p.cantidad_cuotas &&
-        p.periodo_inicio <= periodoFacturado
-    );
+    const planesActivos = (this.data.planes_financiamiento || []).filter((p) => {
+      if (
+        p.medidor_id !== medidor.id ||
+        p.estado !== 'activo' ||
+        p.periodo_inicio > periodoFacturado
+      ) {
+        return false;
+      }
+      const cuotaNum = calcularNumeroCuotaPorTiempo(p.periodo_inicio, periodoFacturado);
+      return cuotaNum !== null && cuotaNum >= 1 && cuotaNum <= p.cantidad_cuotas;
+    });
 
     const correlativo =
       Math.max(
@@ -4038,6 +4053,8 @@ class DatabaseEngine {
     tipoComprobante?: TipoComprobantePago;
     esConceptoPersonalizado?: boolean;
     conceptoPersonalizado?: string;
+    aplicarMoraDinamica?: boolean;
+    moraDinamica?: number;
   }): {
     pago: Pago;
     factura: Factura | null;
@@ -4174,10 +4191,45 @@ class DatabaseEngine {
           ? facturaSegura.saldo
           : facturaSegura.total;
 
-    if (montoCobrado > saldoActual) {
+    const moraInfo = calcularMoraDinamicaAlCobro({
+      factura: facturaSegura,
+      detalles: facturaSegura.detalles,
+      montoMoraFijo: this.getTarifasVigentes().monto_mora_fijo,
+      fechaReferencia: ahora,
+    });
+    const debeAplicarMoraDinamica = Boolean(
+      moraInfo.aplicaMora &&
+        (params.aplicarMoraDinamica === true ||
+          (params.aplicarMoraDinamica === undefined &&
+            montoCobrado > saldoActual &&
+            montoCobrado <= moraInfo.totalConMora))
+    );
+    const montoMoraAAplicar = debeAplicarMoraDinamica
+      ? params.moraDinamica && params.moraDinamica > 0
+        ? Math.min(Math.round(params.moraDinamica), moraInfo.montoMora)
+        : moraInfo.montoMora
+      : 0;
+    const saldoConMora = saldoActual + montoMoraAAplicar;
+
+    if (montoCobrado > saldoConMora) {
       throw new Error(
-        `El monto a pagar (${montoCobrado.toLocaleString('es-PY')} Gs.) no puede superar el saldo pendiente (${saldoActual.toLocaleString('es-PY')} Gs.).`
+        `El monto a pagar (${montoCobrado.toLocaleString('es-PY')} Gs.) no puede superar el saldo pendiente (${saldoConMora.toLocaleString('es-PY')} Gs.).`
       );
+    }
+
+    let detalleMoraInsertado: DetalleFactura | null = null;
+    if (montoMoraAAplicar > 0) {
+      detalleMoraInsertado = {
+        id: generarUUID(),
+        factura_id: facturaSegura.id,
+        concepto: 'mora',
+        descripcion: moraInfo.descripcionDetalleMora,
+        monto: montoMoraAAplicar,
+      };
+      facturaSegura.detalles = [...(facturaSegura.detalles || []), detalleMoraInsertado];
+      facturaSegura.total = facturaSegura.total + montoMoraAAplicar;
+      facturaSegura.saldo_pendiente = saldoConMora;
+      facturaSegura.saldo = saldoConMora;
     }
 
     const nuevoMontoPagado = Math.min(
@@ -4273,6 +4325,33 @@ class DatabaseEngine {
         }
         pago.cobrador_id = cobradorUuid;
 
+        if (detalleMoraInsertado) {
+          const { error: detErr } = await sb.from('detalle_factura').insert({
+            id: detalleMoraInsertado.id,
+            factura_id: facturaSegura.id,
+            concepto: detalleMoraInsertado.concepto,
+            descripcion: detalleMoraInsertado.descripcion,
+            monto: detalleMoraInsertado.monto,
+          });
+          if (detErr && (detErr.code === '42501' || /row-level security/i.test(detErr.message || ''))) {
+            if (typeof sb.rpc === 'function') {
+              await sb.rpc('aplicar_mora_dinamica_factura', {
+                p_factura_id: facturaSegura.id,
+                p_monto_mora: detalleMoraInsertado.monto,
+                p_descripcion: detalleMoraInsertado.descripcion,
+              });
+            }
+          } else if (!detErr) {
+            await sb
+              .from('facturas')
+              .update({
+                total: facturaSegura.total,
+                saldo_pendiente: saldoConMora,
+              })
+              .eq('id', facturaSegura.id);
+          }
+        }
+
         const basePayload = {
           id: pago.id,
           factura_id: pago.factura_id,
@@ -4344,6 +4423,9 @@ class DatabaseEngine {
     tipoComprobante?: TipoComprobantePago;
     esConceptoPersonalizado?: boolean;
     conceptoPersonalizado?: string;
+    aplicarMoraDinamica?: boolean;
+    moraDinamica?: number;
+    fechaReferencia?: string | Date;
     clientOverride?: any;
   }): Promise<{
     pago: Pago;
@@ -4407,15 +4489,58 @@ class DatabaseEngine {
       throw new Error('El monto a pagar debe ser mayor a 0 Gs.');
     }
 
-    if (!esConceptoPersonalizado && montoCobrado > saldoActual) {
-      throw new Error(
-        `El monto a pagar (${montoCobrado.toLocaleString('es-PY')} Gs.) no puede superar el saldo pendiente (${saldoActual.toLocaleString('es-PY')} Gs.).`
-      );
-    }
-
     const fechaPago = (params.fechaPago || new Date().toISOString().split('T')[0]).trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fechaPago)) {
       throw new Error('La fecha de pago debe tener formato YYYY-MM-DD.');
+    }
+
+    const sb = params.clientOverride ?? (supabase && isSupabaseConfigured ? supabase : null);
+
+    if (sb && !esConceptoPersonalizado && factura && (!factura.detalles || factura.detalles.length === 0)) {
+      await this.cargarDetallesFacturasDesdeSupabase(sb, [factura]);
+    }
+
+    const hoyIso = new Date().toISOString().slice(0, 10);
+    const fechaEvalMora =
+      params.fechaReferencia ??
+      (params.aplicarMoraDinamica === true
+        ? fechaPago > hoyIso
+          ? fechaPago
+          : hoyIso
+        : fechaPago);
+
+    const moraInfo =
+      !esConceptoPersonalizado && factura
+        ? calcularMoraDinamicaAlCobro({
+            factura,
+            detalles: factura.detalles,
+            montoMoraFijo: this.getTarifasVigentes().monto_mora_fijo,
+            fechaReferencia: fechaEvalMora,
+          })
+        : null;
+
+    const debeAplicarMoraDinamica = Boolean(
+      !esConceptoPersonalizado &&
+        factura &&
+        moraInfo?.aplicaMora &&
+        (params.aplicarMoraDinamica === true ||
+          (params.aplicarMoraDinamica === undefined &&
+            montoCobrado > saldoActual &&
+            montoCobrado <= moraInfo.totalConMora))
+    );
+
+    const montoMoraAAplicar = debeAplicarMoraDinamica
+      ? params.moraDinamica && params.moraDinamica > 0
+        ? Math.min(Math.round(params.moraDinamica), moraInfo!.montoMora)
+        : moraInfo!.montoMora
+      : 0;
+
+    const saldoConMora = saldoActual + montoMoraAAplicar;
+
+    if (!esConceptoPersonalizado && montoCobrado > saldoConMora) {
+      throw new Error(
+        `El monto a pagar (${montoCobrado.toLocaleString('es-PY')} Gs.) no puede superar el saldo pendiente (${saldoConMora.toLocaleString('es-PY')} Gs.).`
+      );
     }
 
     const numeroRecibo = this.resolverNumeroComprobantePago({
@@ -4441,8 +4566,6 @@ class DatabaseEngine {
       Boolean(v && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v));
 
     let cobradorIdFinal = params.cobradorId || 'cobrador-caja';
-
-    const sb = params.clientOverride ?? (supabase && isSupabaseConfigured ? supabase : null);
 
     // =========================================================================
     // RAMA A: COBRO CON CONCEPTO PERSONALIZADO (TOTALMENTE INDEPENDIENTE)
@@ -4546,6 +4669,10 @@ class DatabaseEngine {
     // RAMA B: COBRO ESTÁNDAR DE FACTURA DE AGUA
     // =========================================================================
     const facturaSegura = factura!;
+    const totalAnteriorFactura = facturaSegura.total;
+    const saldoAnteriorFactura = saldoActual;
+    const totalConMora = totalAnteriorFactura + montoMoraAAplicar;
+
     if (sb) {
       const {
         data: { session },
@@ -4557,6 +4684,71 @@ class DatabaseEngine {
       }
 
       cobradorIdFinal = esUuidValido(params.cobradorId) ? params.cobradorId! : session.user.id;
+      const detalleMoraId = generarUUID();
+      const descripcionMoraAplicar =
+        moraInfo?.descripcionDetalleMora || generarDescripcionMoraVencimiento(facturaSegura);
+      let moraInsertadaDirecto = false;
+
+      if (montoMoraAAplicar > 0) {
+        const { error: detErr } = await sb.from('detalle_factura').insert({
+          id: detalleMoraId,
+          factura_id: facturaSegura.id,
+          concepto: 'mora',
+          descripcion: descripcionMoraAplicar,
+          monto: montoMoraAAplicar,
+        });
+
+        if (detErr) {
+          const esRls =
+            detErr.code === '42501' || /row-level security|permission/i.test(detErr.message || '');
+          if (esRls && typeof sb.rpc === 'function') {
+            const { error: rpcErr } = await sb.rpc('aplicar_mora_dinamica_factura', {
+              p_factura_id: facturaSegura.id,
+              p_monto_mora: montoMoraAAplicar,
+              p_descripcion: descripcionMoraAplicar,
+            });
+            if (rpcErr) {
+              throw new Error(`Error aplicando mora dinámica en Supabase: ${rpcErr.message}`);
+            }
+          } else {
+            throw new Error(
+              `Error registrando recargo por mora en detalle_factura: ${detErr.message}`
+            );
+          }
+        } else {
+          moraInsertadaDirecto = true;
+          const { error: facUpdErr } = await sb
+            .from('facturas')
+            .update({
+              total: totalConMora,
+              saldo_pendiente: saldoConMora,
+            })
+            .eq('id', facturaSegura.id);
+
+          if (facUpdErr) {
+            const esRlsUpd =
+              facUpdErr.code === '42501' ||
+              /row-level security|permission/i.test(facUpdErr.message || '');
+            await sb.from('detalle_factura').delete().eq('id', detalleMoraId);
+            if (esRlsUpd && typeof sb.rpc === 'function') {
+              const { error: rpcErr } = await sb.rpc('aplicar_mora_dinamica_factura', {
+                p_factura_id: facturaSegura.id,
+                p_monto_mora: montoMoraAAplicar,
+                p_descripcion: descripcionMoraAplicar,
+              });
+              if (rpcErr) {
+                throw new Error(`Error aplicando mora dinámica en factura: ${rpcErr.message}`);
+              }
+              moraInsertadaDirecto = false;
+            } else {
+              throw new Error(
+                `Error actualizando total de factura por mora: ${facUpdErr.message}`
+              );
+            }
+          }
+        }
+      }
+
       const pagoId = generarUUID();
 
       const basePayload = {
@@ -4590,10 +4782,43 @@ class DatabaseEngine {
       }
 
       if (pagoErr) {
+        if (moraInsertadaDirecto) {
+          try {
+            await sb
+              .from('facturas')
+              .update({
+                total: totalAnteriorFactura,
+                saldo_pendiente: saldoAnteriorFactura,
+              })
+              .eq('id', facturaSegura.id);
+            await sb.from('detalle_factura').delete().eq('id', detalleMoraId);
+          } catch {
+            // Si falla la reversión automática, se informa el error original del pago
+          }
+        }
         if (pagoErr.code === '23505') {
           throw new Error(`El número de comprobante "${numeroRecibo}" ya existe en la base de datos.`);
         }
         throw new Error(`Error registrando pago en Supabase: ${pagoErr.message}`);
+      }
+
+      if (montoMoraAAplicar > 0) {
+        const detalleMoraLocal: DetalleFactura = {
+          id: detalleMoraId,
+          factura_id: facturaSegura.id,
+          concepto: 'mora',
+          descripcion: descripcionMoraAplicar,
+          monto: montoMoraAAplicar,
+        };
+        const yaExisteMoraEnMemoria = (facturaSegura.detalles || []).some((d) =>
+          esMoraAplicadaAlCobro(d, facturaSegura.detalles)
+        );
+        if (!yaExisteMoraEnMemoria) {
+          facturaSegura.detalles = [...(facturaSegura.detalles || []), detalleMoraLocal];
+        }
+        facturaSegura.total = totalConMora;
+        facturaSegura.saldo_pendiente = saldoConMora;
+        facturaSegura.saldo = saldoConMora;
       }
 
       if (params.cobradorNombre) {
@@ -4624,6 +4849,9 @@ class DatabaseEngine {
       ]);
 
       const estadoAnterior = medidor.estado;
+      if (facRes.data?.total !== undefined && facRes.data?.total !== null) {
+        facturaSegura.total = Number(facRes.data.total);
+      }
       const nuevoMontoPagado =
         facRes.data && facRes.data.monto_pagado !== undefined && facRes.data.monto_pagado !== null
           ? Number(facRes.data.monto_pagado)
@@ -4631,7 +4859,7 @@ class DatabaseEngine {
       const nuevoSaldo =
         facRes.data && facRes.data.saldo_pendiente !== undefined && facRes.data.saldo_pendiente !== null
           ? Number(facRes.data.saldo_pendiente)
-          : Math.max(0, saldoActual - montoCobrado);
+          : Math.max(0, saldoConMora - montoCobrado);
 
       facturaSegura.monto_pagado = Math.min(facturaSegura.total, nuevoMontoPagado);
       facturaSegura.saldo_pendiente = nuevoSaldo;
@@ -4703,8 +4931,22 @@ class DatabaseEngine {
     if (params.cobradorNombre) {
       this.usuariosMap.set(cobradorIdFinal, params.cobradorNombre);
     }
+    if (montoMoraAAplicar > 0) {
+      const detalleMoraLocal: DetalleFactura = {
+        id: generarUUID(),
+        factura_id: facturaSegura.id,
+        concepto: 'mora',
+        descripcion:
+          moraInfo?.descripcionDetalleMora || generarDescripcionMoraVencimiento(facturaSegura),
+        monto: montoMoraAAplicar,
+      };
+      facturaSegura.detalles = [...(facturaSegura.detalles || []), detalleMoraLocal];
+      facturaSegura.total = totalConMora;
+      facturaSegura.saldo_pendiente = saldoConMora;
+      facturaSegura.saldo = saldoConMora;
+    }
     const estadoAnterior = medidor.estado;
-    const nuevoSaldo = Math.max(0, saldoActual - montoCobrado);
+    const nuevoSaldo = Math.max(0, saldoConMora - montoCobrado);
     facturaSegura.monto_pagado = Math.min(facturaSegura.total, (facturaSegura.monto_pagado || 0) + montoCobrado);
     facturaSegura.saldo_pendiente = nuevoSaldo;
     facturaSegura.saldo = nuevoSaldo;
@@ -7008,7 +7250,7 @@ class DatabaseEngine {
 
     for (const det of detalles) {
       if (det.concepto === 'cuota_conexion' || det.concepto === 'perdida_financiada') {
-        const plan = (this.data.planes_financiamiento || []).find(
+        const candidatos = (this.data.planes_financiamiento || []).filter(
           (p) =>
             p.medidor_id === medidorId &&
             p.tipo === det.concepto &&
@@ -7016,9 +7258,26 @@ class DatabaseEngine {
             p.cuotas_pagadas < p.cantidad_cuotas &&
             !planesYaAvanzados.has(p.id)
         );
+        const matchNum = /\(\s*(\d+)\s+de\s+(\d+)\s*\)/i.exec(det.descripcion || '');
+        const cuotaDet = matchNum ? parseInt(matchNum[1], 10) : null;
+        const totalDet = matchNum ? parseInt(matchNum[2], 10) : null;
+
+        const plan =
+          candidatos.find((p) => {
+            const cuotaTiempo = calcularNumeroCuotaPorTiempo(p.periodo_inicio, factura.periodo_facturado);
+            return (
+              cuotaDet !== null &&
+              totalDet !== null &&
+              p.cantidad_cuotas === totalDet &&
+              cuotaTiempo === cuotaDet
+            );
+          }) ||
+          candidatos.find((p) => p.monto_cuota === det.monto) ||
+          candidatos[0];
+
         if (plan) {
           planesYaAvanzados.add(plan.id);
-          plan.cuotas_pagadas += 1;
+          plan.cuotas_pagadas = Math.min(plan.cantidad_cuotas, plan.cuotas_pagadas + 1);
           if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
             plan.estado = 'completado';
           }
@@ -7026,10 +7285,12 @@ class DatabaseEngine {
         }
       } else if (det.concepto === 'otros_trabajos' && !det.cargo_pendiente_id) {
         const descDetalle = (det.descripcion || '').trim();
-        const tieneMarcaCuota =
-          /\(\s*cuota\s+\d+\s+de\s+\d+\s*\)/i.test(descDetalle) ||
-          descDetalle.startsWith('Trabajo:');
+        const matchCuota = /\(\s*cuota\s+(\d+)\s+de\s+(\d+)\s*\)/i.exec(descDetalle);
+        const tieneMarcaCuota = Boolean(matchCuota) || descDetalle.startsWith('Trabajo:');
         if (!tieneMarcaCuota) continue;
+
+        const cuotaEnDetalle = matchCuota ? parseInt(matchCuota[1], 10) : null;
+        const totalEnDetalle = matchCuota ? parseInt(matchCuota[2], 10) : null;
 
         const candidatos = (this.data.planes_financiamiento || []).filter(
           (p) =>
@@ -7043,26 +7304,33 @@ class DatabaseEngine {
 
         const descNorm = descDetalle.toLowerCase();
         let plan = candidatos.find((p) => {
-          const cuotaEsp = p.cuotas_pagadas + 1;
           const descBase = (p.descripcion || '').trim() || 'Otros trabajos';
-          const esperada = `trabajo: ${descBase.toLowerCase()} (cuota ${cuotaEsp} de ${p.cantidad_cuotas})`;
-          return descNorm === esperada;
+          const prefijo = `trabajo: ${descBase.toLowerCase()} (`;
+          const cuotaTiempo = calcularNumeroCuotaPorTiempo(p.periodo_inicio, factura.periodo_facturado);
+          return (
+            descNorm.startsWith(prefijo) &&
+            p.cantidad_cuotas === (totalEnDetalle ?? p.cantidad_cuotas) &&
+            (cuotaEnDetalle === null || cuotaTiempo === cuotaEnDetalle || p.monto_cuota === det.monto)
+          );
         });
 
         if (!plan) {
           plan =
             candidatos.find((p) => {
-              const cuotaEsp = p.cuotas_pagadas + 1;
-              return (
-                descNorm.includes(`(cuota ${cuotaEsp} de ${p.cantidad_cuotas})`) &&
+              const descBase = (p.descripcion || '').trim() || 'Otros trabajos';
+              return descNorm.startsWith(`trabajo: ${descBase.toLowerCase()}`) && p.monto_cuota === det.monto;
+            }) ||
+            candidatos.find(
+              (p) =>
+                (totalEnDetalle === null || p.cantidad_cuotas === totalEnDetalle) &&
                 p.monto_cuota === det.monto
-              );
-            }) || candidatos[0];
+            ) ||
+            candidatos[0];
         }
 
         if (plan) {
           planesYaAvanzados.add(plan.id);
-          plan.cuotas_pagadas += 1;
+          plan.cuotas_pagadas = Math.min(plan.cantidad_cuotas, plan.cuotas_pagadas + 1);
           if (plan.cuotas_pagadas >= plan.cantidad_cuotas) {
             plan.estado = 'completado';
           }
@@ -8056,6 +8324,133 @@ class DatabaseEngine {
       medidor,
       detalles: factura.detalles || [],
       tarifa: this.getTarifasVigentes(),
+    };
+  }
+
+  /**
+   * Obtiene los datos de factura (o los liquida sin mutar el estado si aún no fue emitida en Facturación)
+   * para imprimir el ticket térmico de 80 mm inmediatamente después de registrar una lectura.
+   */
+  public getDatosTicketParaLectura(lectura: Lectura): {
+    factura: Factura;
+    cliente: Cliente;
+    medidor: Medidor;
+    detalles: DetalleFactura[];
+    facturasMedidor: Factura[];
+    boletasVencidasAnteriores: number;
+    esProvisional: boolean;
+  } | null {
+    const medidor = this.data.medidores.find((m) => m.id === lectura.medidor_id);
+    if (!medidor) return null;
+    const cliente = this.data.clientes.find((c) => c.id === medidor.cliente_id);
+    if (!cliente) return null;
+
+    const facturasMedidor = this.data.facturas.filter((f) => f.medidor_id === medidor.id);
+
+    const facturaActiva =
+      (lectura.factura_id
+        ? facturasMedidor.find((f) => f.id === lectura.factura_id && f.estado !== 'anulada')
+        : undefined) ||
+      facturasMedidor.find(
+        (f) => f.estado !== 'anulada' && lecturaTieneFacturaActiva(lectura, [f])
+      ) ||
+      facturasMedidor.find(
+        (f) =>
+          f.estado !== 'anulada' &&
+          (f.periodo_consumo === lectura.periodo || f.periodo_facturado === lectura.periodo)
+      );
+
+    if (facturaActiva) {
+      const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+        facturasMedidor,
+        facturaActiva
+      );
+      return {
+        factura: facturaActiva,
+        cliente,
+        medidor,
+        detalles: facturaActiva.detalles || [],
+        facturasMedidor,
+        boletasVencidasAnteriores,
+        esProvisional: false,
+      };
+    }
+
+    const periodo = lectura.periodo || lectura.fecha_lectura.slice(0, 7);
+    const fechaEmision = lectura.fecha_lectura || `${periodo}-01`;
+    const fechaReferencia = new Date(`${fechaEmision.slice(0, 10)}T12:00:00Z`);
+    const tarifa = this.getTarifaParaFecha(fechaEmision);
+
+    const lecturasAnteriores = this.data.lecturas
+      .filter(
+        (l) =>
+          l.medidor_id === medidor.id &&
+          l.estado === 'confirmada' &&
+          l.id !== lectura.id &&
+          l.periodo < periodo
+      )
+      .sort((a, b) => b.periodo.localeCompare(a.periodo) || b.fecha_lectura.localeCompare(a.fecha_lectura));
+
+    const facturasImpagas = facturasMedidor.filter(
+      (f) =>
+        f.estado !== 'pagada' &&
+        f.estado !== 'anulada' &&
+        f.estado !== 'refinanciada' &&
+        f.periodo_facturado < periodo
+    );
+
+    const cargosPendientes = this.data.cargos_pendientes.filter(
+      (c) =>
+        c.medidor_id === medidor.id &&
+        c.periodo_facturacion === periodo &&
+        c.estado === 'pendiente'
+    );
+
+    const planesActivos = (this.data.planes_financiamiento || []).filter((p) => {
+      if (p.medidor_id !== medidor.id || p.estado !== 'activo' || p.periodo_inicio > periodo) {
+        return false;
+      }
+      const cuotaNum = calcularNumeroCuotaPorTiempo(p.periodo_inicio, periodo);
+      return cuotaNum !== null && cuotaNum >= 1 && cuotaNum <= p.cantidad_cuotas;
+    });
+
+    const correlativo =
+      Math.max(0, ...facturasMedidor.map((f) => Number(f.numero_boleta_medidor) || 0)) + 1;
+    const secuencialSET = calcularSiguienteSecuencialFactura(this.data.facturas);
+
+    const lecturaParaCalculo: Lectura =
+      lectura.estado === 'confirmada' ? lectura : { ...lectura, estado: 'confirmada' };
+
+    const resultado = calcularFacturaIndividual({
+      medidor,
+      clienteId: medidor.cliente_id,
+      periodo,
+      lecturaMes: lecturaParaCalculo,
+      lecturasAnteriores,
+      facturasImpagasAnteriores: facturasImpagas,
+      cargosPendientes,
+      planesFinanciamiento: planesActivos,
+      tarifa,
+      fechaEmision,
+      fechaReferencia,
+      correlativoPorMedidor: correlativo,
+      numeroFactura: formatearNumeroFacturaSET(secuencialSET),
+    });
+
+    const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+      facturasMedidor,
+      resultado.factura,
+      fechaReferencia
+    );
+
+    return {
+      factura: resultado.factura,
+      cliente,
+      medidor,
+      detalles: resultado.detalles,
+      facturasMedidor,
+      boletasVencidasAnteriores,
+      esProvisional: true,
     };
   }
 

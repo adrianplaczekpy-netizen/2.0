@@ -1688,13 +1688,29 @@ export const MedidoresView: React.FC<MedidoresViewProps> = ({
               ) : (
                 <span />
               )}
-              <button
-                type="button"
-                onClick={() => setSelectedMedidorId(null)}
-                className="px-4 py-2 bg-stone-900 text-white font-semibold rounded-lg text-xs"
-              >
-                Cerrar
-              </button>
+              <div className="flex items-center gap-2">
+                {onGoToCaja && medidorDetalle.medidor && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const id = medidorDetalle.medidor!.id;
+                      setSelectedMedidorId(null);
+                      onGoToCaja(id);
+                    }}
+                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>Cobrar en Caja</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedMedidorId(null)}
+                  className="px-4 py-2 bg-stone-900 text-white font-semibold rounded-lg text-xs cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
             </div>
           </div>
         </div>

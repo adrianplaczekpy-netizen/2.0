@@ -18,6 +18,7 @@ export interface LecturaOfflineQueueItem {
     numeroMedidor: number;
     lecturaActual: number;
     fechaLectura: string;
+    periodo?: string;
     fotoUrl: string;
     observaciones?: string;
     fotoObservacionUrl?: string;

@@ -21,6 +21,8 @@ import {
   puedeAnularFactura,
   puedeRegistrarPago,
   ETIQUETAS_CONCEPTO_FACTURA,
+  calcularMoraDinamicaAlCobro,
+  contarBoletasVencidasAnteriores,
 } from '../services/facturacionHelpers';
 import { useAuth } from '../context/AuthContext';
 import { MetodoPago, TipoComprobantePago } from '../types';
@@ -137,6 +139,13 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
   }
 
   const detallesOrdenados = ordenarYFiltrarDetalles(data.detalles);
+  const tarifaVigente = db.getTarifasVigentes();
+  const moraDinamicaInfo = calcularMoraDinamicaAlCobro({
+    factura,
+    detalles: data.detalles,
+    montoMoraFijo: tarifaVigente.monto_mora_fijo,
+  });
+  const saldoConMora = moraDinamicaInfo.totalConMora;
   const numFacturaLegible = formatearNumeroFactura(factura);
   const estadoInfo = ESTADO_LABELS[factura.estado] || {
     label: factura.estado,
@@ -161,7 +170,7 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
   const handleAbrirFormularioPago = () => {
     setLocalError(null);
     setShowAnularForm(false);
-    setMontoPago(String(saldoPendiente));
+    setMontoPago(String(saldoConMora));
     setMetodoPago('efectivo');
     setFechaPago(new Date().toISOString().split('T')[0]);
     setTipoComprobante('factura_legal');
@@ -202,8 +211,8 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
         setLocalError('Ingresá un monto válido mayor a 0 Gs.');
         return;
       }
-      if (Math.round(montoNum) > saldoPendiente) {
-        setLocalError(`El monto no puede superar el saldo pendiente (${formatGs(saldoPendiente)}).`);
+      if (Math.round(montoNum) > saldoConMora) {
+        setLocalError(`El monto no puede superar el total a pagar (${formatGs(saldoConMora)}).`);
         return;
       }
     }
@@ -228,6 +237,8 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
         tipoComprobante,
         esConceptoPersonalizado,
         conceptoPersonalizado: esConceptoPersonalizado ? conceptoPersonalizado.trim() : undefined,
+        aplicarMoraDinamica: !esConceptoPersonalizado && moraDinamicaInfo.aplicaMora,
+        moraDinamica: !esConceptoPersonalizado ? moraDinamicaInfo.montoMora : 0,
       });
 
       if (esConceptoPersonalizado) {
@@ -397,11 +408,10 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
     setLocalError(null);
     try {
       const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
-      const boletasVencidasAnteriores = facturasMedidor.filter(
-        (f) =>
-          (f.estado === 'vencida' || f.estado === 'refinanciada') &&
-          f.periodo_facturado < factura.periodo_facturado
-      ).length;
+      const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+        facturasMedidor,
+        factura
+      );
 
       const doc = generarBoletaTermica80mm({
         factura,
@@ -662,6 +672,18 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
                 {formatGs(saldoPendiente)}
               </span>
             </div>
+            {moraDinamicaInfo.aplicaMora && (
+              <>
+                <div className="flex justify-between items-center text-xs font-bold text-red-700 pt-1">
+                  <span>{moraDinamicaInfo.etiquetaMoraModal}</span>
+                  <span className="tabular-nums">+ {formatGs(moraDinamicaInfo.montoMora)}</span>
+                </div>
+                <div className="flex justify-between items-center text-sm font-black text-stone-900 border-t border-stone-200 pt-1.5">
+                  <span>Total a Pagar</span>
+                  <span className="text-red-700 tabular-nums">{formatGs(saldoConMora)}</span>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Formulario de Pago Inline (dentro de la ficha de factura) */}
@@ -739,41 +761,60 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
                   </span>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label htmlFor="pago-monto" className="text-xs font-bold text-stone-700 block mb-1">
-                      Monto a cobrar (Gs.) *
-                    </label>
-                    <input
-                      id="pago-monto"
-                      type="number"
-                      min={1}
-                      max={saldoPendiente}
-                      step={1}
-                      required
-                      value={montoPago}
-                      onChange={(e) => setMontoPago(e.target.value)}
-                      className="w-full min-h-[44px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm font-bold text-stone-900 tabular-nums focus:outline-hidden focus:border-emerald-600"
-                    />
-                    <span className="text-[11px] text-stone-600 block mt-0.5 tabular-nums">
-                      Saldo pendiente máximo: {formatGs(saldoPendiente)}
-                    </span>
+                <div className="space-y-3">
+                  <div className="p-3 bg-white border border-stone-200 rounded-lg space-y-1 text-xs">
+                    <div className="flex justify-between items-center text-stone-600">
+                      <span>Saldo de boleta:</span>
+                      <span className="font-bold text-stone-900 tabular-nums">{formatGs(saldoPendiente)}</span>
+                    </div>
+                    {moraDinamicaInfo.aplicaMora && (
+                      <div className="flex justify-between items-center text-red-700 font-bold">
+                        <span>{moraDinamicaInfo.etiquetaMoraModal}</span>
+                        <span className="tabular-nums">+ {formatGs(moraDinamicaInfo.montoMora)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between items-center pt-1.5 border-t border-stone-200 font-black text-stone-900">
+                      <span>Total a Pagar</span>
+                      <span className="text-sm text-emerald-800 tabular-nums">{formatGs(saldoConMora)}</span>
+                    </div>
                   </div>
 
-                  <div>
-                    <label htmlFor="pago-metodo" className="text-xs font-bold text-stone-700 block mb-1">
-                      Método de pago *
-                    </label>
-                    <select
-                      id="pago-metodo"
-                      value={metodoPago}
-                      onChange={(e) => setMetodoPago(e.target.value as MetodoPago)}
-                      className="w-full min-h-[44px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm font-semibold text-stone-900 focus:outline-hidden focus:border-emerald-600"
-                    >
-                      <option value="efectivo">Efectivo</option>
-                      <option value="transferencia">Transferencia</option>
-                      <option value="cheque">Cheque</option>
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="pago-monto" className="text-xs font-bold text-stone-700 block mb-1">
+                        Monto a cobrar (Gs.) *
+                      </label>
+                      <input
+                        id="pago-monto"
+                        type="number"
+                        min={1}
+                        max={saldoConMora}
+                        step={1}
+                        required
+                        value={montoPago}
+                        onChange={(e) => setMontoPago(e.target.value)}
+                        className="w-full min-h-[44px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm font-bold text-stone-900 tabular-nums focus:outline-hidden focus:border-emerald-600"
+                      />
+                      <span className="text-[11px] text-stone-600 block mt-0.5 tabular-nums">
+                        Total máximo a cobrar: {formatGs(saldoConMora)}
+                      </span>
+                    </div>
+
+                    <div>
+                      <label htmlFor="pago-metodo" className="text-xs font-bold text-stone-700 block mb-1">
+                        Método de pago *
+                      </label>
+                      <select
+                        id="pago-metodo"
+                        value={metodoPago}
+                        onChange={(e) => setMetodoPago(e.target.value as MetodoPago)}
+                        className="w-full min-h-[44px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm font-semibold text-stone-900 focus:outline-hidden focus:border-emerald-600"
+                      >
+                        <option value="efectivo">Efectivo</option>
+                        <option value="transferencia">Transferencia</option>
+                        <option value="cheque">Cheque</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
               )}

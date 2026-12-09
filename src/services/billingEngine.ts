@@ -100,6 +100,27 @@ export function get_tarifa_vigente_param<K extends keyof TarifaConfig>(
 }
 
 /**
+ * Calcula el número de cuota correspondiente según la diferencia en meses
+ * entre el periodo_inicio del plan (YYYY-MM) y el periodo_facturado actual (YYYY-MM).
+ * Fórmula: (AñoFacturado - AñoInicio) * 12 + (MesFacturado - MesInicio) + 1
+ */
+export function calcularNumeroCuotaPorTiempo(
+  periodoInicio: string,
+  periodoFacturado: string
+): number | null {
+  const matchIni = /^(\d{4})-(0[1-9]|1[0-2])$/.exec((periodoInicio || '').trim());
+  const matchFac = /^(\d{4})-(0[1-9]|1[0-2])$/.exec((periodoFacturado || '').trim());
+  if (!matchIni || !matchFac) return null;
+
+  const anioInicio = parseInt(matchIni[1], 10);
+  const mesInicio = parseInt(matchIni[2], 10);
+  const anioFacturado = parseInt(matchFac[1], 10);
+  const mesFacturado = parseInt(matchFac[2], 10);
+
+  return (anioFacturado - anioInicio) * 12 + (mesFacturado - mesInicio) + 1;
+}
+
+/**
  * Helper para generar UUIDs seguros
  */
 export function generarUUID(): string {
@@ -393,21 +414,28 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
     });
   }
 
-  // Planes de financiamiento activos de 'otros_trabajos' con periodo_inicio <= periodo actual
-  // NO incrementar cuotas_pagadas todavía (se hace al pagar la factura)
-  const planesOtrosTrabajos = (params.planesFinanciamiento || []).filter(
-    (p) =>
-      p.medidor_id === params.medidor.id &&
-      p.tipo === 'otros_trabajos' &&
-      p.estado === 'activo' &&
-      p.periodo_inicio <= params.periodo &&
-      p.cuotas_pagadas < p.cantidad_cuotas &&
-      p.monto_cuota > 0
-  );
+  // Planes de financiamiento activos de 'otros_trabajos'
+  // El número de cuota se calcula según el tiempo transcurrido (periodo_inicio -> params.periodo)
+  // Solo se incluye si 1 <= cuotaNumero <= cantidad_cuotas. cuotas_pagadas es solo auditoría.
+  const planesOtrosTrabajos = (params.planesFinanciamiento || []).filter((p) => {
+    if (
+      p.medidor_id !== params.medidor.id ||
+      p.tipo !== 'otros_trabajos' ||
+      p.estado !== 'activo' ||
+      p.monto_cuota <= 0
+    ) {
+      return false;
+    }
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(p.periodo_inicio, params.periodo);
+    return cuotaNumero !== null && cuotaNumero >= 1 && cuotaNumero <= p.cantidad_cuotas;
+  });
 
   for (const planTrabajo of planesOtrosTrabajos) {
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(planTrabajo.periodo_inicio, params.periodo);
+    if (cuotaNumero === null || cuotaNumero < 1 || cuotaNumero > planTrabajo.cantidad_cuotas) {
+      continue;
+    }
     montoOtrosTrabajos += planTrabajo.monto_cuota;
-    const cuotaX = planTrabajo.cuotas_pagadas + 1;
     const totalY = planTrabajo.cantidad_cuotas;
     const descripcionBase = (planTrabajo.descripcion || '').trim() || 'Otros trabajos';
 
@@ -415,69 +443,79 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
       id: generarUUID(),
       factura_id: facturaId,
       concepto: 'otros_trabajos',
-      descripcion: `Trabajo: ${descripcionBase} (Cuota ${cuotaX} de ${totalY})`,
+      descripcion: `Trabajo: ${descripcionBase} (Cuota ${cuotaNumero} de ${totalY})`,
       monto: planTrabajo.monto_cuota,
     });
   }
 
   // -------------------------------------------------------------------------
   // e) Cuota de conexión
-  // Buscar planes activos con tipo = 'cuota_conexion' y periodo_inicio <= periodo actual
-  // NO incrementar cuotas_pagadas todavía (se hace al pagar la factura)
+  // Calcular cuotaNumero por diferencia de meses entre periodo_inicio y params.periodo
+  // Solo incluir si cuotaNumero >= 1 y cuotaNumero <= plan.cantidad_cuotas
   // -------------------------------------------------------------------------
-  const planConexion = (params.planesFinanciamiento || []).find(
-    (p) =>
-      p.medidor_id === params.medidor.id &&
-      p.tipo === 'cuota_conexion' &&
-      p.estado === 'activo' &&
-      p.periodo_inicio <= params.periodo &&
-      p.cuotas_pagadas < p.cantidad_cuotas &&
-      p.monto_cuota > 0
-  );
+  const planConexion = (params.planesFinanciamiento || []).find((p) => {
+    if (
+      p.medidor_id !== params.medidor.id ||
+      p.tipo !== 'cuota_conexion' ||
+      p.estado !== 'activo' ||
+      p.monto_cuota <= 0
+    ) {
+      return false;
+    }
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(p.periodo_inicio, params.periodo);
+    return cuotaNumero !== null && cuotaNumero >= 1 && cuotaNumero <= p.cantidad_cuotas;
+  });
 
   let montoCuotaConexion = 0;
   if (planConexion) {
-    montoCuotaConexion = planConexion.monto_cuota;
-    const cuotaX = planConexion.cuotas_pagadas + 1;
-    const totalY = planConexion.cantidad_cuotas;
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(planConexion.periodo_inicio, params.periodo);
+    if (cuotaNumero !== null && cuotaNumero >= 1 && cuotaNumero <= planConexion.cantidad_cuotas) {
+      montoCuotaConexion = planConexion.monto_cuota;
+      const totalY = planConexion.cantidad_cuotas;
 
-    detalles.push({
-      id: generarUUID(),
-      factura_id: facturaId,
-      concepto: 'cuota_conexion',
-      descripcion: `Cuota de conexión (${cuotaX} de ${totalY})`,
-      monto: montoCuotaConexion,
-    });
+      detalles.push({
+        id: generarUUID(),
+        factura_id: facturaId,
+        concepto: 'cuota_conexion',
+        descripcion: `Cuota de conexión (${cuotaNumero} de ${totalY})`,
+        monto: montoCuotaConexion,
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
   // f) Pérdida financiada
-  // Buscar planes activos con tipo = 'perdida_financiada' y periodo_inicio <= periodo actual
-  // NO incrementar cuotas_pagadas todavía
+  // Calcular cuotaNumero por diferencia de meses entre periodo_inicio y params.periodo
+  // Solo incluir si cuotaNumero >= 1 y cuotaNumero <= plan.cantidad_cuotas
   // -------------------------------------------------------------------------
-  const planPerdida = (params.planesFinanciamiento || []).find(
-    (p) =>
-      p.medidor_id === params.medidor.id &&
-      p.tipo === 'perdida_financiada' &&
-      p.estado === 'activo' &&
-      p.periodo_inicio <= params.periodo &&
-      p.cuotas_pagadas < p.cantidad_cuotas &&
-      p.monto_cuota > 0
-  );
+  const planPerdida = (params.planesFinanciamiento || []).find((p) => {
+    if (
+      p.medidor_id !== params.medidor.id ||
+      p.tipo !== 'perdida_financiada' ||
+      p.estado !== 'activo' ||
+      p.monto_cuota <= 0
+    ) {
+      return false;
+    }
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(p.periodo_inicio, params.periodo);
+    return cuotaNumero !== null && cuotaNumero >= 1 && cuotaNumero <= p.cantidad_cuotas;
+  });
 
   let montoPerdidaFinanciada = 0;
   if (planPerdida) {
-    montoPerdidaFinanciada = planPerdida.monto_cuota;
-    const cuotaX = planPerdida.cuotas_pagadas + 1;
-    const totalY = planPerdida.cantidad_cuotas;
+    const cuotaNumero = calcularNumeroCuotaPorTiempo(planPerdida.periodo_inicio, params.periodo);
+    if (cuotaNumero !== null && cuotaNumero >= 1 && cuotaNumero <= planPerdida.cantidad_cuotas) {
+      montoPerdidaFinanciada = planPerdida.monto_cuota;
+      const totalY = planPerdida.cantidad_cuotas;
 
-    detalles.push({
-      id: generarUUID(),
-      factura_id: facturaId,
-      concepto: 'perdida_financiada',
-      descripcion: `Pérdida financiada (${cuotaX} de ${totalY})`,
-      monto: montoPerdidaFinanciada,
-    });
+      detalles.push({
+        id: generarUUID(),
+        factura_id: facturaId,
+        concepto: 'perdida_financiada',
+        descripcion: `Pérdida financiada (${cuotaNumero} de ${totalY})`,
+        monto: montoPerdidaFinanciada,
+      });
+    }
   }
 
   // -------------------------------------------------------------------------

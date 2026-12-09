@@ -28,6 +28,7 @@ import {
   toggleCameraFacingMode,
   triggerNativeCameraInput,
 } from '../utils/cameraHelper';
+import { generarBoletaTermica80mm } from './pdfService';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -1266,6 +1267,314 @@ test('17. Períodos de historial son dinámicos ordenados descendentemente y sin
   assert.match(viewSource, /periodosDisponibles\.map/);
   assert.match(viewSource, /listaLectoresOpciones\.map/);
 });
+
+test('18. Botón "Ver boleta" en LecturasMobileView genera SIEMPRE Ticket Térmico 80mm sin condicional de estado (y FacturaDetalleModal conserva A5 para pagadas)', () => {
+  const lecturasViewPath = path.resolve(process.cwd(), 'src/components/LecturasMobileView.tsx');
+  const lecturasSource = fs.readFileSync(lecturasViewPath, 'utf8');
+
+  // Debe importar y llamar directamente a generarBoletaTermica80mm y descargarPdfDocumento
+  assert.match(lecturasSource, /import\s*\{[^}]*generarBoletaTermica80mm[^}]*\}\s*from\s*['"]\.\.\/services\/pdfService['"]/);
+  assert.match(lecturasSource, /import\s*\{[^}]*descargarPdfDocumento[^}]*\}\s*from\s*['"]\.\.\/services\/pdfService['"]/);
+  assert.equal(lecturasSource.includes('descargarBoletaServer'), false);
+  assert.equal(lecturasSource.includes('generarComprobantePagoPDF'), false);
+
+  // Extraer función handleDescargarBoleta y confirmar ausencia de condicional por estado de factura
+  const fnMatch = lecturasSource.match(
+    /const handleDescargarBoleta =[\s\S]*?finally\s*\{[\s\S]*?\n\s*\};/
+  );
+  assert.ok(fnMatch, 'Debe existir handleDescargarBoleta en LecturasMobileView.tsx');
+  const fnBody = fnMatch![0];
+  assert.equal(/factura\.estado\s*===/.test(fnBody), false, 'No debe evaluar estado de factura');
+  assert.match(fnBody, /generarBoletaTermica80mm\s*\(\{/);
+  assert.match(fnBody, /factura,/);
+  assert.match(fnBody, /cliente,/);
+  assert.match(fnBody, /medidor,/);
+  assert.match(fnBody, /detalles:/);
+  assert.match(fnBody, /descargarPdfDocumento\s*\(/);
+
+  // FacturaDetalleModal debe conservar la lógica de Recibo A5 cuando la factura está pagada
+  const modalPath = path.resolve(process.cwd(), 'src/components/FacturaDetalleModal.tsx');
+  const modalSource = fs.readFileSync(modalPath, 'utf8');
+  assert.match(modalSource, /if\s*\(factura\.estado === 'pagada'\)[\s\S]*?generarComprobantePagoPDF/);
+
+  // Verificar que generarBoletaTermica80mm produce siempre ticket de 80mm para pagada, pendiente y vencida
+  const cliente = {
+    id: CLIENTE_ID,
+    nombre_completo: 'Cliente Prueba Ticket',
+    documento: '1234567',
+    direccion: 'Calle Principal 123',
+    telefono: '0981111222',
+    email: 'test@aguateria.py',
+    fecha_alta: '2026-01-01',
+  };
+  const medidor = {
+    id: MEDIDOR_ID,
+    cliente_id: CLIENTE_ID,
+    numero_medidor: 45,
+    direccion: 'Calle Principal 123',
+    zona: 'Centro',
+    latitud: -25.401,
+    longitud: -57.361,
+    estado: 'activo' as const,
+    fecha_instalacion: '2026-01-01',
+    fecha_corte: null,
+    mora_congelada: 0,
+  };
+
+  for (const estado of ['pagada', 'pendiente', 'vencida'] as const) {
+    const factura = {
+      id: `fac-${estado}`,
+      cliente_id: CLIENTE_ID,
+      medidor_id: MEDIDOR_ID,
+      periodo_facturado: '2026-11',
+      fecha_emision: '2026-12-01',
+      fecha_vencimiento: '2026-12-10',
+      lectura_anterior: 100,
+      lectura_actual: 112,
+      consumo_m3: 12,
+      total: 35700,
+      saldo: estado === 'pagada' ? 0 : 35700,
+      estado,
+      es_tercera_boleta: false,
+      alerta_consumo_elevado: false,
+      detalles: [
+        {
+          id: 'det-1',
+          factura_id: `fac-${estado}`,
+          concepto: 'consumo_agua' as const,
+          descripcion: 'Consumo de agua potable (12 m³)',
+          monto: 35000,
+        },
+        {
+          id: 'det-2',
+          factura_id: `fac-${estado}`,
+          concepto: 'erssan' as const,
+          descripcion: 'Aporte Ley ERSSAN (2%)',
+          monto: 700,
+        },
+      ],
+    };
+
+    const doc = generarBoletaTermica80mm({
+      factura,
+      cliente,
+      medidor,
+      detalles: factura.detalles,
+    });
+    assert.equal(Math.round(doc.internal.pageSize.getWidth()), 80);
+  }
+});
+
+test('19. Flujo post-guardado de lectura: elimina auto-avance 1.4s, resuelve datos de factura y permite Imprimir Ticket 80mm o Siguiente Medidor', async () => {
+  const lecturasViewPath = path.resolve(process.cwd(), 'src/components/LecturasMobileView.tsx');
+  const lecturasSource = fs.readFileSync(lecturasViewPath, 'utf8');
+
+  // 1. Verificar eliminación del temporizador automático de 1.4 segundos
+  assert.equal(lecturasSource.includes('autoAdvanceTimerRef'), false);
+  assert.equal(/setTimeout\([^)]*1400/.test(lecturasSource), false);
+
+  // 2. Verificar Modal de Éxito y sus dos botones principales + pregunta post-impresión
+  assert.match(lecturasSource, /Lectura guardada \(\{lecturaConfirmadaExito\.consumoM3\} m³\)/);
+  assert.match(lecturasSource, /Imprimir Ticket 80mm/);
+  assert.match(lecturasSource, /Siguiente Medidor/);
+  assert.match(lecturasSource, /mostrarConfirmacionSiguiente/);
+  assert.match(lecturasSource, /handleImprimirTicketExito/);
+  assert.match(lecturasSource, /handleAvanzarSiguienteMedidorDesdeExito/);
+
+  // 3. Verificar db.getDatosTicketParaLectura tanto antes como después de emitir factura formal
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  mock.tables.lecturas.push({
+    id: 'eeeeeeee-1111-4111-8111-111111111111',
+    medidor_id: MEDIDOR_ID,
+    periodo: '2026-11',
+    fecha_lectura: '2026-11-15',
+    lectura_anterior: 85,
+    lectura_actual: 100,
+    consumo_m3: 15,
+    foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+    estado: 'confirmada',
+    registrado_por: LECTOR_USER_ID,
+    fecha_registro: '2026-11-15T10:00:00Z',
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const reg = await db.registrarLecturaAsync(
+    {
+      numeroMedidor: mock.tables.medidores[0].numero_medidor,
+      lecturaActual: 115,
+      fechaLectura: '2026-12-09',
+      fotoUrl: 'data:image/jpeg;base64,/9j/demo',
+      estado: 'confirmada',
+      registradoPorId: LECTOR_USER_ID,
+    },
+    { clientOverride: mock.client }
+  );
+
+  // Caso A: Lectura recién guardada sin factura emitida aún -> calcula liquidación provisional sin mutar facturas
+  const antesCount = db.getFullData().facturas.length;
+  const datosProvisionales = db.getDatosTicketParaLectura(reg.lectura);
+  assert.ok(datosProvisionales, 'Debe resolver datos de ticket incluso antes de emitir factura');
+  assert.equal(datosProvisionales!.esProvisional, true);
+  assert.equal(datosProvisionales!.factura.consumo_m3, reg.consumoM3);
+  assert.equal(datosProvisionales!.factura.consumo_m3, 15);
+  assert.ok(datosProvisionales!.detalles.length > 0);
+  assert.equal(db.getFullData().facturas.length, antesCount);
+
+  const docProv = generarBoletaTermica80mm({
+    factura: datosProvisionales!.factura,
+    cliente: datosProvisionales!.cliente,
+    medidor: datosProvisionales!.medidor,
+    detalles: datosProvisionales!.detalles,
+    facturasMedidor: datosProvisionales!.facturasMedidor,
+    boletasVencidasAnteriores: datosProvisionales!.boletasVencidasAnteriores,
+  });
+  assert.equal(Math.round(docProv.internal.pageSize.getWidth()), 80);
+
+  // Caso B: Cuando ya existe una factura emitida para esa lectura/período -> usa la factura real
+  const emitida = await db.generarFacturaIndividualAsync({
+    numeroMedidor: mock.tables.medidores[0].numero_medidor,
+    periodoConsumo: '2026-12',
+    periodoFacturado: '2026-12',
+    clientOverride: mock.client,
+  });
+  const datosReales = db.getDatosTicketParaLectura(reg.lectura);
+  assert.ok(datosReales);
+  assert.equal(datosReales!.esProvisional, false);
+  assert.equal(datosReales!.factura.id, emitida.factura.id);
+});
+
+test('20. Confirmar lectura persiste factura real en Supabase con períodos editables y maneja errores RLS sin mostrar modal de éxito', async () => {
+  const lecturasViewPath = path.resolve(process.cwd(), 'src/components/LecturasMobileView.tsx');
+  const lecturasSource = fs.readFileSync(lecturasViewPath, 'utf8');
+
+  // 1. Verificar inputs editables de Período de Consumo y Período Facturado en LecturasMobileView
+  assert.match(lecturasSource, /id="periodo-consumo-input"[\s\S]*?type="month"/);
+  assert.match(lecturasSource, /id="periodo-facturado-input"[\s\S]*?type="month"/);
+  assert.match(lecturasSource, /Período de Consumo/);
+  assert.match(lecturasSource, /Período Facturado/);
+
+  // 2. Verificar que ejecutarRegistroFinal persiste con await db.generarFacturaIndividualAsync y limpia éxito ante error
+  const fnMatch = lecturasSource.match(
+    /const ejecutarRegistroFinal = async[\s\S]*?\n  \};/
+  );
+  assert.ok(fnMatch, 'Debe existir ejecutarRegistroFinal en LecturasMobileView.tsx');
+  const fnBody = fnMatch![0];
+  assert.match(fnBody, /periodo:\s*periodoConsumoFinal/);
+  assert.match(fnBody, /await db\.generarFacturaIndividualAsync\s*\(\{/);
+  assert.match(fnBody, /periodoConsumo:\s*periodoConsumoFinal/);
+  assert.match(fnBody, /periodoFacturado:\s*periodoFacturadoFinal/);
+  assert.match(fnBody, /db\.getFacturaPorId\(facturaRes\.factura\.id\)/);
+  assert.match(fnBody, /catch\s*\(err:\s*any\)\s*\{[\s\S]*?setLecturaConfirmadaExito\(null\)[\s\S]*?mostrarToast\('error',\s*errMsg\)/);
+
+  // Verificar que handleImprimirTicketExito imprime usando la factura persistida en DB
+  const imprimirMatch = lecturasSource.match(
+    /const handleImprimirTicketExito = \(\) => \{[\s\S]*?\n  \};/
+  );
+  assert.ok(imprimirMatch, 'Debe existir handleImprimirTicketExito');
+  assert.match(imprimirMatch![0], /db\.getFacturaPorId\(lecturaConfirmadaExito\.factura\.id\)/);
+  assert.match(imprimirMatch![0], /generarBoletaTermica80mm\s*\(\{/);
+
+  // 3. Prueba end-to-end contra Supabase mock: lectura en 2026-12-09 con períodos editados 2026-11 -> 2026-12
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  mock.tables.lecturas.push({
+    id: 'ffffffff-1111-4111-8111-111111111111',
+    medidor_id: MEDIDOR_ID,
+    periodo: '2026-10',
+    fecha_lectura: '2026-10-20',
+    lectura_anterior: 50,
+    lectura_actual: 60,
+    consumo_m3: 10,
+    foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+    estado: 'confirmada',
+    registrado_por: LECTOR_USER_ID,
+    fecha_registro: '2026-10-20T10:00:00Z',
+  });
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  const reg = await db.registrarLecturaAsync(
+    {
+      numeroMedidor: mock.tables.medidores[0].numero_medidor,
+      lecturaActual: 75,
+      fechaLectura: '2026-12-09',
+      periodo: '2026-11',
+      fotoUrl: 'data:image/jpeg;base64,/9j/demo',
+      estado: 'confirmada',
+      registradoPorId: LECTOR_USER_ID,
+    },
+    { clientOverride: mock.client }
+  );
+
+  assert.equal(reg.lectura.periodo, '2026-11');
+  assert.equal(reg.consumoM3, 15);
+  assert.equal(mock.tables.lecturas[1].periodo, '2026-11');
+
+  const facRes = await db.generarFacturaIndividualAsync({
+    numeroMedidor: mock.tables.medidores[0].numero_medidor,
+    periodoConsumo: '2026-11',
+    periodoFacturado: '2026-12',
+    clientOverride: mock.client,
+  });
+
+  // Persistida en Supabase mock (tablas facturas y detalle_factura)
+  assert.equal(mock.tables.facturas.length, 1);
+  assert.equal(mock.tables.facturas[0].id, facRes.factura.id);
+  assert.equal(mock.tables.facturas[0].periodo_consumo, '2026-11');
+  assert.equal(mock.tables.facturas[0].periodo_facturado, '2026-12');
+  assert.ok(mock.tables.detalle_factura.length >= 2);
+
+  // Recarga desde Supabase confirma disponibilidad inmediata en Facturación y para el ticket 80mm
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+  const facturaDb = db.getFacturaPorId(facRes.factura.id);
+  assert.ok(facturaDb, 'La factura debe existir tras recargar desde Supabase');
+  assert.equal(facturaDb!.factura.periodo_consumo, '2026-11');
+  assert.equal(facturaDb!.factura.periodo_facturado, '2026-12');
+
+  const docTicket = generarBoletaTermica80mm({
+    factura: facturaDb!.factura,
+    cliente: facturaDb!.cliente,
+    medidor: facturaDb!.medidor,
+    detalles: facturaDb!.detalles,
+  });
+  assert.equal(Math.round(docTicket.internal.pageSize.getWidth()), 80);
+
+  // 4. Error RLS en facturas debe lanzar excepción y NO mutar facturas en memoria
+  const mockRlsError = createStatefulSupabaseMock();
+  mockRlsError.tables.lecturas.push({
+    id: 'ffffffff-2222-4222-8222-222222222222',
+    medidor_id: MEDIDOR_ID,
+    periodo: '2026-11',
+    fecha_lectura: '2026-12-09',
+    lectura_anterior: 60,
+    lectura_actual: 72,
+    consumo_m3: 12,
+    foto_medidor_url: 'data:image/jpeg;base64,/9j/demo',
+    estado: 'confirmada',
+    registrado_por: LECTOR_USER_ID,
+    fecha_registro: '2026-12-09T10:00:00Z',
+  });
+  await db.loadFromSupabase({ clientOverride: mockRlsError.client, force: true });
+  mockRlsError.setFailInsert({
+    message: 'new row violates row-level security policy for table "facturas"',
+    code: '42501',
+  });
+  const facturasAntesError = db.getFullData().facturas.length;
+
+  await assert.rejects(
+    async () => {
+      await db.generarFacturaIndividualAsync({
+        numeroMedidor: mockRlsError.tables.medidores[0].numero_medidor,
+        periodoConsumo: '2026-11',
+        periodoFacturado: '2026-12',
+        clientOverride: mockRlsError.client,
+      });
+    },
+    /Error persistiendo factura/
+  );
+  assert.equal(db.getFullData().facturas.length, facturasAntesError);
+});
+
 
 
 

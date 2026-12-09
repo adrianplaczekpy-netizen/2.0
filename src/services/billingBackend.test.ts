@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import {
   calcularFacturaIndividual,
   calcularFechaVencimiento,
+  calcularNumeroCuotaPorTiempo,
   get_tarifa_vigente_param,
   ResumenFacturacionMensual,
 } from './billingEngine';
@@ -4276,25 +4277,68 @@ test('51. generarBoletaTermica80mm muestra ÚLTIMO AVISO (1 vencida anterior), D
     estado: 'pendiente',
   };
 
-  // Verificar conteo puro (ignora pagadas y períodos futuros/iguales; cuenta vencida y refinanciada)
+  // Verificar conteo consecutivo hacia atrás (incluye vencida, pendiente y refinanciada; ignora anulada y solo se detiene en pagada)
   const facOctRefinanciada: Factura = {
     ...facOctVencida,
     id: 'fac-2026-10-ref',
     estado: 'refinanciada',
+    saldo_pendiente: 0,
+    saldo: 0,
   };
   const facNovRefinanciada: Factura = {
     ...facNovVencida,
     id: 'fac-2026-11-ref',
     estado: 'refinanciada',
+    saldo_pendiente: 0,
+    saldo: 0,
+  };
+  const facNovPagada: Factura = {
+    ...facNovVencida,
+    id: 'fac-2026-11-pag',
+    estado: 'pagada',
+    saldo_pendiente: 0,
+    saldo: 0,
+  };
+  const facNovAnulada: Factura = {
+    ...facNovVencida,
+    id: 'fac-2026-11-anu',
+    estado: 'anulada',
+    saldo_pendiente: 0,
+    saldo: 0,
   };
 
   assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facActual, facEneFuturaVencida], facActual), 0);
+  // Si noviembre está pagada, el bucle se detiene aunque octubre esté vencida/refinanciada -> 0
+  assert.equal(contarBoletasVencidasAnteriores([facOctRefinanciada, facNovPagada, facActual], facActual), 0);
+  // Si noviembre está anulada, se ignora y sigue contando octubre vencida/refinanciada -> 1
+  assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facOctVencida, facNovAnulada, facActual], facActual), 1);
+  // Con anulada intercalada entre dos impagas (sep refinanciada + oct anulada + nov refinanciada) -> 2
+  const facSepRefinanciada: Factura = {
+    ...facSepPagada,
+    id: 'fac-2026-09-ref',
+    estado: 'refinanciada',
+    saldo_pendiente: 0,
+    saldo: 0,
+  };
+  const facOctAnulada: Factura = {
+    ...facOctVencida,
+    id: 'fac-2026-10-anu',
+    estado: 'anulada',
+    saldo_pendiente: 0,
+    saldo: 0,
+  };
+  assert.equal(
+    contarBoletasVencidasAnteriores([facSepRefinanciada, facOctAnulada, facNovRefinanciada, facActual], facActual),
+    2
+  );
+  // 1 boleta refinanciada, vencida o pendiente anterior -> 1
   assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facOctVencida, facActual, facEneFuturaVencida], facActual), 1);
   assert.equal(contarBoletasVencidasAnteriores([facSepPagada, facOctRefinanciada, facActual], facActual), 1);
   assert.equal(
-    contarBoletasVencidasAnteriores([facSepPagada, facOctPendienteVencidaPorFecha, facActual], facActual, new Date('2026-11-30')),
+    contarBoletasVencidasAnteriores([facSepPagada, facOctPendienteVencidaPorFecha, facActual], facActual),
     1
   );
+  // 2 boletas consecutivas (vencida/refinanciada) -> 2
   assert.equal(
     contarBoletasVencidasAnteriores([facSepPagada, facOctVencida, facNovVencida, facActual, facEneFuturaVencida], facActual),
     2
@@ -4304,18 +4348,18 @@ test('51. generarBoletaTermica80mm muestra ÚLTIMO AVISO (1 vencida anterior), D
     2
   );
 
-  // Caso 0: Sin boletas vencidas/refinanciadas anteriores -> sin avisos
+  // Caso 0: Última boleta anterior pagada (aunque haya refinanciadas previas) -> sin avisos
   const doc0 = generarBoletaTermica80mm({
     factura: facActual,
     cliente: cli,
     medidor: med,
-    facturasMedidor: [facSepPagada, facActual],
+    facturasMedidor: [facOctRefinanciada, facNovPagada, facActual],
   });
   const raw0 = Buffer.from(doc0.output('arraybuffer')).toString('latin1');
-  assert.ok(!raw0.includes('LTIMO AVISO'), 'Sin vencidas/refinanciadas anteriores no debe mostrar ÚLTIMO AVISO');
-  assert.ok(!raw0.includes('DESCONEXI'), 'Sin vencidas/refinanciadas anteriores no debe mostrar DESCONEXIÓN');
+  assert.ok(!raw0.includes('LTIMO AVISO'), 'Si noviembre está pagada no debe mostrar ÚLTIMO AVISO');
+  assert.ok(!raw0.includes('DESCONEXI'), 'Si noviembre está pagada no debe mostrar DESCONEXIÓN');
 
-  // Caso 1: 1 boleta refinanciada anterior -> ÚNICAMENTE "ÚLTIMO AVISO" (sin fecha)
+  // Caso 1: 1 boleta refinanciada anterior (con saldo 0 trasladado) -> ÚNICAMENTE "ÚLTIMO AVISO"
   const doc1 = generarBoletaTermica80mm({
     factura: facActual,
     cliente: cli,
@@ -4876,6 +4920,398 @@ test('48. Historial de Pagos diferencia descripcionConcepto entre Factura de agu
   assert.ok(factViewSrc.includes('value="recibos"'));
   assert.ok(factViewSrc.includes('Recibos de agua'));
 });
+
+test('58. Medidor 595: cuotas de planes (cuota_conexion, perdida_financiada, otros_trabajos) se calculan por tiempo y no se duplican si falta pago previo', async () => {
+  // 1. Verificar fórmula exacta de calcularNumeroCuotaPorTiempo
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2026-10'), 0);
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2026-11'), 1);
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2026-12'), 2);
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2027-01'), 3);
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2028-06'), 20);
+  assert.equal(calcularNumeroCuotaPorTiempo('2026-11', '2028-07'), 21);
+
+  const med595: Medidor = {
+    id: 'med-595-test',
+    cliente_id: 'cli-595',
+    numero_medidor: 595,
+    direccion: 'Calle 595',
+    zona: 'Centro',
+    latitud: -25.4,
+    longitud: -57.3,
+    estado: 'activo',
+    fecha_instalacion: '2026-10-01',
+    fecha_corte: null,
+    mora_congelada: 0,
+  };
+
+  const planConexion: PlanFinanciamiento = {
+    id: 'plan-595-con',
+    medidor_id: med595.id,
+    cliente_id: med595.cliente_id,
+    tipo: 'cuota_conexion',
+    descripcion: 'Conexión Medidor 595',
+    monto_total: 600000,
+    cantidad_cuotas: 20,
+    monto_cuota: 30000,
+    periodo_inicio: '2026-11',
+    cuotas_pagadas: 1, // Solo pagó noviembre; diciembre impago
+    estado: 'activo',
+    registrado_por: 'admin',
+    fecha_registro: '2026-11-01',
+  };
+
+  const planPerdida: PlanFinanciamiento = {
+    id: 'plan-595-perd',
+    medidor_id: med595.id,
+    cliente_id: med595.cliente_id,
+    tipo: 'perdida_financiada',
+    descripcion: 'Pérdida interna',
+    monto_total: 400000,
+    cantidad_cuotas: 20,
+    monto_cuota: 20000,
+    periodo_inicio: '2026-11',
+    cuotas_pagadas: 1, // Solo pagó noviembre; diciembre impago
+    estado: 'activo',
+    registrado_por: 'admin',
+    fecha_registro: '2026-11-01',
+  };
+
+  const planTrabajo: PlanFinanciamiento = {
+    id: 'plan-595-trab',
+    medidor_id: med595.id,
+    cliente_id: med595.cliente_id,
+    tipo: 'otros_trabajos',
+    descripcion: 'Extensión de cañería',
+    monto_total: 200000,
+    cantidad_cuotas: 20,
+    monto_cuota: 10000,
+    periodo_inicio: '2026-11',
+    cuotas_pagadas: 1, // Solo pagó noviembre; diciembre impago
+    estado: 'activo',
+    registrado_por: 'admin',
+    fecha_registro: '2026-11-01',
+  };
+
+  // Emitir Enero 2027 (2027-01): aunque cuotas_pagadas=1, debe calcular Cuota 3 de 20 en los 3 planes
+  const resEnero = calcularFacturaIndividual({
+    medidor: med595,
+    clienteId: med595.cliente_id,
+    periodo: '2027-01',
+    lecturaMes: {
+      id: 'lec-595-ene',
+      medidor_id: med595.id,
+      periodo: '2026-12',
+      fecha_lectura: '2026-12-28',
+      lectura_anterior: 10,
+      lectura_actual: 20,
+      consumo_m3: 10,
+      foto_medidor_url: '',
+      estado: 'confirmada',
+      registrado_por: 'lector',
+      fecha_registro: '2026-12-28',
+    },
+    facturasImpagasAnteriores: [],
+    cargosPendientes: [],
+    planesFinanciamiento: [planConexion, planPerdida, planTrabajo],
+    correlativoPorMedidor: 3,
+    fechaReferencia: new Date('2027-01-05'),
+    fechaEmision: '2027-01-01',
+  });
+
+  const detCon = resEnero.detalles.find((d) => d.concepto === 'cuota_conexion');
+  const detPerd = resEnero.detalles.find((d) => d.concepto === 'perdida_financiada');
+  const detTrab = resEnero.detalles.find((d) => d.concepto === 'otros_trabajos');
+
+  assert.equal(detCon?.descripcion, 'Cuota de conexión (3 de 20)');
+  assert.equal(detPerd?.descripcion, 'Pérdida financiada (3 de 20)');
+  assert.equal(detTrab?.descripcion, 'Trabajo: Extensión de cañería (Cuota 3 de 20)');
+
+  // 2. Validar cuotaNumero <= cantidad_cuotas: en 2028-07 (cuota 21 > 20) NO debe agregarse ninguno
+  const resExcedido = calcularFacturaIndividual({
+    medidor: med595,
+    clienteId: med595.cliente_id,
+    periodo: '2028-07',
+    lecturaMes: {
+      id: 'lec-595-jul',
+      medidor_id: med595.id,
+      periodo: '2028-06',
+      fecha_lectura: '2028-06-28',
+      lectura_anterior: 20,
+      lectura_actual: 25,
+      consumo_m3: 5,
+      foto_medidor_url: '',
+      estado: 'confirmada',
+      registrado_por: 'lector',
+      fecha_registro: '2028-06-28',
+    },
+    facturasImpagasAnteriores: [],
+    cargosPendientes: [],
+    planesFinanciamiento: [planConexion, planPerdida, planTrabajo],
+    correlativoPorMedidor: 21,
+    fechaReferencia: new Date('2028-07-05'),
+    fechaEmision: '2028-07-01',
+  });
+
+  assert.equal(resExcedido.detalles.some((d) => d.concepto === 'cuota_conexion'), false);
+  assert.equal(resExcedido.detalles.some((d) => d.concepto === 'perdida_financiada'), false);
+  assert.equal(resExcedido.detalles.some((d) => d.concepto === 'otros_trabajos'), false);
+
+  // 3. Flujo completo en db con registrarCobroAsync:
+  // Plan de 3 cuotas desde 2026-11 -> paga 2026-11 (cuotas_pagadas=1), NO paga 2026-12,
+  // genera 2027-01 (Cuota 3 de 3) y al pagar sube cuotas_pagadas de 1 -> 2 (sigue activo hasta llegar a 3)
+  db.clearData();
+  const data = db.getFullData();
+  data.clientes.push({
+    id: 'cli-595-db',
+    nombre_completo: 'Cliente 595',
+    documento: '5950595',
+    direccion: 'Calle 595',
+    telefono: '0981595595',
+    email: 'cli595@test.py',
+    fecha_alta: '2026-01-01',
+  });
+  data.medidores.push({ ...med595, id: 'med-595-db', cliente_id: 'cli-595-db' });
+
+  const planConDb = db.agregarPlanFinanciamiento({
+    medidor_id: 'med-595-db',
+    cliente_id: 'cli-595-db',
+    tipo: 'cuota_conexion',
+    descripcion: 'Conexión 595',
+    monto_total: 90000,
+    cantidad_cuotas: 3,
+    monto_cuota: 30000,
+    periodo_inicio: '2026-11',
+    registrado_por: 'admin',
+  });
+  const planTrabDb = await db.agregarPlanOtrosTrabajosAsync({
+    medidor_id: 'med-595-db',
+    cliente_id: 'cli-595-db',
+    descripcion: 'Caño 595',
+    monto_total: 60000,
+    cantidad_cuotas: 3,
+    periodo_inicio: '2026-11',
+    registrado_por: 'admin',
+  });
+
+  // Simular que ya pagó cuota 1 de noviembre (auditoría cuotas_pagadas = 1) y diciembre quedó sin pagar
+  planConDb.cuotas_pagadas = 1;
+  planTrabDb.cuotas_pagadas = 1;
+
+  db.registrarLectura({
+    numeroMedidor: 595,
+    lecturaActual: 15,
+    fechaLectura: '2026-12-28',
+    fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    estado: 'confirmada',
+  });
+
+  const emitEne = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 595,
+    periodoConsumo: '2026-12',
+    periodoFacturado: '2027-01',
+  });
+
+  assert.equal(
+    emitEne.detalles.find((d) => d.concepto === 'cuota_conexion')?.descripcion,
+    'Cuota de conexión (3 de 3)'
+  );
+  assert.equal(
+    emitEne.detalles.find((d) => d.concepto === 'otros_trabajos')?.descripcion,
+    'Trabajo: Caño 595 (Cuota 3 de 3)'
+  );
+  assert.equal(planConDb.cuotas_pagadas, 1);
+  assert.equal(planTrabDb.cuotas_pagadas, 1);
+
+  await db.registrarCobroAsync({
+    facturaId: emitEne.factura.id,
+    monto: emitEne.factura.total,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0005951',
+    fechaPago: '2027-01-05',
+  });
+
+  // Incrementa cuotas_pagadas en 1 (1 -> 2) y sigue 'activo' porque 2 < 3
+  assert.equal(planConDb.cuotas_pagadas, 2);
+  assert.equal(planConDb.estado, 'activo');
+  assert.equal(planTrabDb.cuotas_pagadas, 2);
+  assert.equal(planTrabDb.estado, 'activo');
+
+  // Si se paga otra factura con cuota cuando cuotas_pagadas === 2 -> llega a 3 y pasa a 'completado'
+  const facRetro: Factura = {
+    id: 'fac-595-dic-retro',
+    medidor_id: 'med-595-db',
+    cliente_id: 'cli-595-db',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-31',
+    estado: 'pendiente',
+    total: 51000,
+    saldo: 51000,
+    saldo_pendiente: 51000,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 2,
+    detalles: [
+      {
+        id: 'det-r1',
+        factura_id: 'fac-595-dic-retro',
+        concepto: 'cuota_conexion',
+        descripcion: 'Cuota de conexión (2 de 3)',
+        monto: 30000,
+      },
+      {
+        id: 'det-r2',
+        factura_id: 'fac-595-dic-retro',
+        concepto: 'otros_trabajos',
+        descripcion: 'Trabajo: Caño 595 (Cuota 2 de 3)',
+        monto: 20000,
+      },
+      {
+        id: 'det-r3',
+        factura_id: 'fac-595-dic-retro',
+        concepto: 'erssan',
+        descripcion: 'ERSSAN 2%',
+        monto: 1000,
+      },
+    ],
+  };
+  data.facturas.push(facRetro);
+
+  await db.registrarCobroAsync({
+    facturaId: facRetro.id,
+    monto: facRetro.total,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0005952',
+    fechaPago: '2027-01-06',
+  });
+
+  assert.equal(planConDb.cuotas_pagadas, 3);
+  assert.equal(planConDb.estado, 'completado');
+  assert.equal(planTrabDb.cuotas_pagadas, 3);
+  assert.equal(planTrabDb.estado, 'completado');
+});
+
+test('59. Medidor 595: tras saldar boleta consolidada en enero, las boletas refinanciadas con saldo 0 no disparan ÚLTIMO AVISO ni DESCONEXIÓN en febrero', async () => {
+  db.clearData();
+  const data = db.getFullData();
+  const cli: Cliente = {
+    id: 'cli-595-avisos',
+    nombre_completo: 'Cliente Medidor 595',
+    documento: '5950000',
+    direccion: 'San Gabriel 595',
+    telefono: '0981595000',
+    email: '595@aguateria.py',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-595-avisos',
+    cliente_id: cli.id,
+    numero_medidor: 595,
+    estado: 'moroso',
+  };
+  const facDicRef: Factura = {
+    id: 'fac-595-dic',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-11',
+    periodo_facturado: '2026-12',
+    fecha_emision: '2026-12-01',
+    fecha_vencimiento: '2026-12-31',
+    estado: 'refinanciada',
+    total: 40000,
+    saldo_pendiente: 0,
+    saldo: 0,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 1,
+    numero_factura: '001-002-0000595',
+  };
+  const facEneConsolidada: Factura = {
+    id: 'fac-595-ene',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-12',
+    periodo_facturado: '2027-01',
+    fecha_emision: '2027-01-01',
+    fecha_vencimiento: '2027-01-31',
+    estado: 'vencida',
+    total: 83000,
+    saldo_pendiente: 83000,
+    saldo: 83000,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 2,
+    numero_factura: '001-002-0000596',
+  };
+  const facFebNueva: Factura = {
+    id: 'fac-595-feb',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2027-01',
+    periodo_facturado: '2027-02',
+    fecha_emision: '2027-02-01',
+    fecha_vencimiento: '2027-02-28',
+    estado: 'pendiente',
+    total: 36720,
+    saldo_pendiente: 36720,
+    saldo: 36720,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 3,
+    numero_factura: '001-002-0000597',
+  };
+  data.clientes.push(cli);
+  data.medidores.push(med);
+  data.facturas.push(facDicRef, facEneConsolidada, facFebNueva);
+  data.lecturas.push({
+    id: 'lec-595-feb-ticket',
+    medidor_id: med.id,
+    periodo: '2027-01',
+    fecha_lectura: '2027-01-28',
+    lectura_anterior: 100,
+    lectura_actual: 105,
+    consumo_m3: 5,
+    foto_medidor_url: '',
+    estado: 'confirmada',
+    factura_id: facFebNueva.id,
+    registrado_por: 'lector',
+    fecha_registro: '2027-01-28',
+  });
+
+  // Antes de pagar enero: diciembre (refinanciada) + enero (vencida) -> 2 consecutivas (DESCONEXIÓN)
+  // Y mirando solo enero frente a diciembre refinanciada -> 1 consecutiva (ÚLTIMO AVISO)
+  assert.equal(contarBoletasVencidasAnteriores(data.facturas, facEneConsolidada), 1);
+  assert.equal(contarBoletasVencidasAnteriores(data.facturas, facFebNueva), 2);
+
+  // Cliente paga totalmente la boleta de enero -> estado = 'pagada' -> el bucle retrocede desde febrero, choca con 'pagada' y se detiene en 0
+  await db.registrarCobroAsync({
+    facturaId: facEneConsolidada.id,
+    monto: facEneConsolidada.total,
+    metodoPago: 'efectivo',
+    numeroRecibo: '001-002-0000596',
+    fechaPago: '2027-01-25',
+  });
+
+  // Ahora enero está pagada (detiene el bucle aunque diciembre siga refinanciada) -> 0 avisos
+  assert.equal(contarBoletasVencidasAnteriores(data.facturas, facFebNueva), 0);
+  const ticketFeb = db.getDatosTicketParaLectura(data.lecturas[0]);
+  assert.ok(ticketFeb);
+  assert.equal(ticketFeb!.boletasVencidasAnteriores, 0);
+
+  const docFeb = generarBoletaTermica80mm({
+    factura: facFebNueva,
+    cliente: cli,
+    medidor: med,
+    facturasMedidor: data.facturas,
+    boletasVencidasAnteriores: ticketFeb!.boletasVencidasAnteriores,
+  });
+  const rawFeb = Buffer.from(docFeb.output('arraybuffer')).toString('latin1');
+  assert.ok(!rawFeb.includes('LTIMO AVISO'), 'Al estar al día no debe mostrar ÚLTIMO AVISO');
+  assert.ok(!rawFeb.includes('DESCONEXI'), 'Al estar al día no debe mostrar DESCONEXIÓN');
+});
+
+
 
 
 

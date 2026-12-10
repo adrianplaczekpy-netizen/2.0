@@ -8,11 +8,11 @@ import { useAuth } from '../context/AuthContext';
 import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { formatGs } from '../services/billingRules';
-import { calcularMoraDinamicaAlCobro } from '../services/facturacionHelpers';
+import { calcularMoraDinamicaAlCobro, contarBoletasVencidasAnteriores } from '../services/facturacionHelpers';
 import { Factura, MetodoPago, TipoComprobantePago } from '../types';
 import {
   descargarPdfDocumento,
-  generarBoletaPDF,
+  generarBoletaTermica80mm,
   generarComprobantePagoPDF,
   pdfDocToValidBlob,
 } from '../services/pdfService';
@@ -300,16 +300,22 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
       return;
     }
 
-    const doc = generarBoletaPDF({
+    const facturasMedidor = medidorActual.facturas;
+    const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+      facturasMedidor,
+      factura
+    );
+    const doc = generarBoletaTermica80mm({
       factura,
       cliente: medidorActual.cliente,
       medidor: medidorActual.medidor,
       detalles: factura.detalles,
-      tarifa: db.getTarifasVigentes(),
+      facturasMedidor,
+      boletasVencidasAnteriores,
     });
     descargarPdfDocumento(
       doc,
-      `Boleta_${factura.periodo_facturado}_Med_${medidorActual.medidor.numero_medidor}.pdf`
+      `Ticket_80mm_${factura.periodo_facturado}_Med_${medidorActual.medidor.numero_medidor}.pdf`
     );
   };
 
@@ -669,11 +675,12 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
         </div>
       )}
 
-      {/* Detalle del Medidor Seleccionado y sus Boletas Independientes */}
+      {/* Detalle del Medidor Seleccionado, Historial de Pagos y Boletas */}
       {medidorActual && medidorActual.medidor && medidorActual.cliente ? (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Tarjeta lateral: Datos del Cliente y Medidor */}
-          <div className="bg-white rounded-xl border border-stone-200 p-5 space-y-4 h-fit">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+          {/* Columna Izquierda (1/3 en desktop, arriba en móvil): Datos del Cliente y Medidor */}
+          <div className="lg:col-span-1 space-y-4">
+            <div className="bg-white rounded-xl border border-stone-200 p-5 space-y-4 h-fit">
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
                 <span className="text-xs font-bold uppercase text-stone-500">Unidad de Medición</span>
@@ -766,250 +773,257 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
                 </button>
               </div>
             )}
+            </div>
           </div>
 
-          {/* Listado de Facturas del Medidor */}
-          <div className="lg:col-span-2 space-y-4">
+          {/* Columna Derecha (2/3 en desktop, medio + abajo en móvil): Historial de Pagos arriba y Lista de Boletas abajo */}
+          <div className="lg:col-span-2 space-y-6">
+            {/* Arriba en columna derecha: Historial de Pagos del Medidor */}
             <div className="bg-white rounded-xl border border-stone-200 p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                <h3 className="font-bold text-stone-900 text-base">
-                  Boletas del Medidor N° {medidorActual.medidor.numero_medidor}
-                </h3>
-                {/* Selector de Método de Pago */}
-                <div className="flex items-center gap-1.5 text-xs">
-                  <span className="text-stone-500 font-medium">Método de cobro:</span>
-                  <select
-                    value={metodoPago}
-                    onChange={(e) => setMetodoPago(e.target.value as MetodoPago)}
-                    className="p-1.5 bg-stone-50 border border-stone-300 rounded-md font-semibold text-stone-800"
-                  >
-                    <option value="efectivo">Efectivo</option>
-                    <option value="transferencia">Transferencia Bancaria</option>
-                    <option value="cheque">Cheque</option>
-                  </select>
-                </div>
+            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+              <h3 className="font-bold text-stone-900 text-base flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-emerald-600" />
+                <span>Historial de Pagos — Medidor N° {medidorActual.medidor.numero_medidor}</span>
+              </h3>
+              <span className="text-xs font-bold text-stone-500 tabular-nums">
+                {historialPagosMedidor.length} {historialPagosMedidor.length === 1 ? 'pago' : 'pagos'}
+              </span>
+            </div>
+
+            {historialPagosMedidor.length === 0 ? (
+              <div className="p-6 text-center text-xs text-stone-500">
+                Este medidor aún no registra pagos ni cobros independientes.
               </div>
+            ) : (
+              <div className="divide-y divide-stone-100">
+                {historialPagosMedidor.map((p) => {
+                  const handleDescargarPagoMedidor = () => {
+                    if (!medidorActual?.cliente || !medidorActual?.medidor) return;
+                    const doc = generarComprobantePagoPDF({
+                      factura: p.esPersonalizado ? null : p.factura,
+                      cliente: medidorActual.cliente,
+                      medidor: medidorActual.medidor,
+                      pago: p,
+                      detalles: p.esPersonalizado ? undefined : p.factura?.detalles,
+                      tarifa: db.getTarifasVigentes(),
+                      numeroRecibo: p.numero_recibo,
+                      fechaPago: p.fecha_pago,
+                      montoAbonado: p.monto,
+                      metodoPago: p.metodo_pago,
+                      cobradorNombre: p.cobradorNombre || user?.nombre || user?.email || 'Caja Central',
+                      saldoRestante: p.esPersonalizado ? 0 : (p.factura?.saldo_pendiente ?? 0),
+                      tipoComprobante: p.tipo_comprobante,
+                      esConceptoPersonalizado: p.esPersonalizado,
+                      conceptoPersonalizado: p.esPersonalizado ? p.descripcionConcepto : undefined,
+                    });
+                    const prefix = p.esPersonalizado ? 'Recibo_Personalizado' : 'Recibo';
+                    descargarPdfDocumento(
+                      doc,
+                      `${prefix}_${p.numero_recibo || p.fecha_pago}_Med_${medidorActual.medidor.numero_medidor}.pdf`
+                    );
+                  };
 
-              {medidorActual.facturas.length === 0 ? (
-                <div className="p-8 text-center text-sm text-stone-500">
-                  No hay facturas emitidas para este medidor.
-                </div>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {medidorActual.facturas.map((f) => {
-                    const saldo = obtenerSaldoFactura(f);
-                    const montoPagado = f.monto_pagado || (f.estado === 'pagada' ? f.total : 0);
-                    const esParcial = saldo > 0 && montoPagado > 0;
-
-                    return (
-                      <div key={f.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-sm text-stone-900">
-                              Periodo {f.periodo_facturado}
+                  return (
+                    <div
+                      key={p.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-stone-900">
+                            {p.numero_recibo || '--'}
+                          </span>
+                          {p.esPersonalizado ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold uppercase">
+                              Concepto Personalizado
                             </span>
-                            <span
-                              className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
-                                f.estado === 'pagada'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : f.estado === 'refinanciada'
-                                    ? 'bg-indigo-100 text-indigo-800'
-                                    : esParcial
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : f.estado === 'vencida'
-                                        ? 'bg-red-100 text-red-800'
-                                        : 'bg-stone-100 text-stone-800'
-                              }`}
-                            >
-                              {f.estado === 'pagada'
-                                ? 'PAGADA'
+                          ) : p.tipo_comprobante === 'recibo_sin_valor_fiscal' ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold uppercase">
+                              Recibo de Agua
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold uppercase">
+                              Factura de Agua
+                            </span>
+                          )}
+                          <span className="font-semibold text-stone-800">{p.descripcionConcepto}</span>
+                        </div>
+                        <div className="text-[11px] text-stone-500 flex flex-wrap gap-x-3">
+                          <span>Fecha: {p.fecha_pago}</span>
+                          <span className="uppercase">Método: {p.metodo_pago}</span>
+                          <span>Cobrador: {p.cobradorNombre}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 self-end sm:self-auto">
+                        <span className="font-black text-emerald-700 text-sm tabular-nums">
+                          {formatGs(p.monto)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleDescargarPagoMedidor}
+                          title="Descargar Comprobante PDF"
+                          className="p-2 text-stone-700 hover:text-stone-900 hover:bg-stone-100 rounded-lg border border-stone-200 cursor-pointer"
+                        >
+                          <FileDown className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Abajo: Lista de Boletas por períodos */}
+          <div className="bg-white rounded-xl border border-stone-200 p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+              <h3 className="font-bold text-stone-900 text-base">
+                Boletas del Medidor N° {medidorActual.medidor.numero_medidor}
+              </h3>
+              {/* Selector de Método de Pago */}
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="text-stone-500 font-medium">Método de cobro:</span>
+                <select
+                  value={metodoPago}
+                  onChange={(e) => setMetodoPago(e.target.value as MetodoPago)}
+                  className="p-1.5 bg-stone-50 border border-stone-300 rounded-md font-semibold text-stone-800"
+                >
+                  <option value="efectivo">Efectivo</option>
+                  <option value="transferencia">Transferencia Bancaria</option>
+                  <option value="cheque">Cheque</option>
+                </select>
+              </div>
+            </div>
+
+            {medidorActual.facturas.length === 0 ? (
+              <div className="p-8 text-center text-sm text-stone-500">
+                No hay facturas emitidas para este medidor.
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100">
+                {medidorActual.facturas.map((f) => {
+                  const saldo = obtenerSaldoFactura(f);
+                  const montoPagado = f.monto_pagado || (f.estado === 'pagada' ? f.total : 0);
+                  const esParcial = saldo > 0 && montoPagado > 0;
+
+                  return (
+                    <div key={f.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-sm text-stone-900">
+                            Periodo {f.periodo_facturado}
+                          </span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
+                              f.estado === 'pagada'
+                                ? 'bg-emerald-100 text-emerald-800'
                                 : f.estado === 'refinanciada'
-                                  ? 'REFINANCIADA'
+                                  ? 'bg-indigo-100 text-indigo-800'
                                   : esParcial
-                                    ? 'PAGO PARCIAL'
-                                    : f.estado}
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : f.estado === 'vencida'
+                                      ? 'bg-red-100 text-red-800'
+                                      : 'bg-stone-100 text-stone-800'
+                            }`}
+                          >
+                            {f.estado === 'pagada'
+                              ? 'PAGADA'
+                              : f.estado === 'refinanciada'
+                                ? 'REFINANCIADA'
+                                : esParcial
+                                  ? 'PAGO PARCIAL'
+                                  : f.estado}
+                          </span>
+                          {f.es_tercera_boleta && f.estado !== 'refinanciada' && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-sm bg-red-600 text-white font-bold">
+                              3ra Boleta (Corte día 11)
                             </span>
-                            {f.es_tercera_boleta && f.estado !== 'refinanciada' && (
-                              <span className="text-[10px] px-2 py-0.5 rounded-sm bg-red-600 text-white font-bold">
-                                3ra Boleta (Corte día 11)
-                              </span>
-                            )}
-                            {f.alerta_consumo_elevado && (
-                              <span className="text-[10px] px-2 py-0.5 rounded-sm bg-red-100 text-red-700 font-bold border border-red-300">
-                                Consumo Elevado
-                              </span>
-                            )}
-                          </div>
+                          )}
+                          {f.alerta_consumo_elevado && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-sm bg-red-100 text-red-700 font-bold border border-red-300">
+                              Consumo Elevado
+                            </span>
+                          )}
+                        </div>
 
-                          <div className="text-xs text-stone-500 flex flex-wrap gap-x-4">
-                            <span>Emisión: {f.fecha_emision}</span>
-                            <span className="font-semibold text-stone-700">Vencimiento: {f.fecha_vencimiento}</span>
-                            {f.consumo_m3 !== undefined && <span>Consumo: {f.consumo_m3} m³</span>}
+                        <div className="text-xs text-stone-500 flex flex-wrap gap-x-4">
+                          <span>Emisión: {f.fecha_emision}</span>
+                          <span className="font-semibold text-stone-700">Vencimiento: {f.fecha_vencimiento}</span>
+                          {f.consumo_m3 !== undefined && <span>Consumo: {f.consumo_m3} m³</span>}
+                        </div>
+                        {f.estado === 'refinanciada' && f.motivo && (
+                          <div className="text-[11px] font-semibold text-indigo-700">
+                            {f.motivo}
                           </div>
-                          {f.estado === 'refinanciada' && f.motivo && (
-                            <div className="text-[11px] font-semibold text-indigo-700">
-                              {f.motivo}
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-4">
+                        <div className="text-right text-xs">
+                          <div className="text-stone-500">
+                            Total: <span className="font-bold text-stone-800">{formatGs(f.total)}</span>
+                          </div>
+                          <div className="text-sm font-black text-stone-900">
+                            Saldo:{' '}
+                            <span
+                              className={
+                                f.estado === 'refinanciada' || f.estado === 'anulada'
+                                  ? 'text-stone-500'
+                                  : saldo > 0
+                                    ? 'text-red-700'
+                                    : 'text-emerald-700'
+                              }
+                            >
+                              {formatGs(saldo)}
+                            </span>
+                          </div>
+                          {f.estado === 'pagada' && f.fecha_pago && (
+                            <div className="text-[10px] text-emerald-600 font-medium">
+                              Cancelada el {f.fecha_pago}
                             </div>
                           )}
                         </div>
 
-                        <div className="flex items-center gap-4">
-                          <div className="text-right text-xs">
-                            <div className="text-stone-500">
-                              Total: <span className="font-bold text-stone-800">{formatGs(f.total)}</span>
-                            </div>
-                            <div className="text-sm font-black text-stone-900">
-                              Saldo:{' '}
-                              <span
-                                className={
-                                  f.estado === 'refinanciada' || f.estado === 'anulada'
-                                    ? 'text-stone-500'
-                                    : saldo > 0
-                                      ? 'text-red-700'
-                                      : 'text-emerald-700'
-                                }
-                              >
-                                {formatGs(saldo)}
-                              </span>
-                            </div>
-                            {f.estado === 'pagada' && f.fecha_pago && (
-                              <div className="text-[10px] text-emerald-600 font-medium">
-                                Cancelada el {f.fecha_pago}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            {/* Botón Descargar Boleta / Recibo de Pago PDF */}
-                            <button
-                              type="button"
-                              onClick={() => handleDescargarBoleta(f)}
-                              title={
-                                f.estado === 'pagada'
-                                  ? 'Descargar Recibo de Pago PDF'
-                                  : 'Descargar boleta oficial PDF'
-                              }
-                              className="p-2 text-stone-600 hover:text-stone-900 hover:bg-stone-100 rounded-lg border border-stone-200 cursor-pointer"
-                            >
-                              <FileDown className="w-4 h-4" />
-                            </button>
-
-                            {/* Botón Cobrar en Caja (Total o Parcial) */}
-                            {f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada' && (
-                              <button
-                                type="button"
-                                disabled={guardandoCobro || procesandoReconexion}
-                                onClick={() => abrirModalCobro(f)}
-                                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs rounded-lg shadow-xs flex items-center gap-1 cursor-pointer transition-colors"
-                              >
-                                <DollarSign className="w-4 h-4" />
-                                <span>Cobrar</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {/* Historial de Pagos del Medidor (incluye facturas de agua y Concepto Personalizado con factura_id = null) */}
-            <div className="bg-white rounded-xl border border-stone-200 p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                <h3 className="font-bold text-stone-900 text-base flex items-center gap-2">
-                  <Receipt className="w-4 h-4 text-emerald-600" />
-                  <span>Historial de Pagos — Medidor N° {medidorActual.medidor.numero_medidor}</span>
-                </h3>
-                <span className="text-xs font-bold text-stone-500 tabular-nums">
-                  {historialPagosMedidor.length} {historialPagosMedidor.length === 1 ? 'pago' : 'pagos'}
-                </span>
-              </div>
-
-              {historialPagosMedidor.length === 0 ? (
-                <div className="p-6 text-center text-xs text-stone-500">
-                  Este medidor aún no registra pagos ni cobros independientes.
-                </div>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {historialPagosMedidor.map((p) => {
-                    const handleDescargarPagoMedidor = () => {
-                      if (!medidorActual?.cliente || !medidorActual?.medidor) return;
-                      const doc = generarComprobantePagoPDF({
-                        factura: p.esPersonalizado ? null : p.factura,
-                        cliente: medidorActual.cliente,
-                        medidor: medidorActual.medidor,
-                        pago: p,
-                        detalles: p.esPersonalizado ? undefined : p.factura?.detalles,
-                        tarifa: db.getTarifasVigentes(),
-                        numeroRecibo: p.numero_recibo,
-                        fechaPago: p.fecha_pago,
-                        montoAbonado: p.monto,
-                        metodoPago: p.metodo_pago,
-                        cobradorNombre: p.cobradorNombre || user?.nombre || user?.email || 'Caja Central',
-                        saldoRestante: p.esPersonalizado ? 0 : (p.factura?.saldo_pendiente ?? 0),
-                        tipoComprobante: p.tipo_comprobante,
-                        esConceptoPersonalizado: p.esPersonalizado,
-                        conceptoPersonalizado: p.esPersonalizado ? p.descripcionConcepto : undefined,
-                      });
-                      const prefix = p.esPersonalizado ? 'Recibo_Personalizado' : 'Recibo';
-                      descargarPdfDocumento(
-                        doc,
-                        `${prefix}_${p.numero_recibo || p.fecha_pago}_Med_${medidorActual.medidor.numero_medidor}.pdf`
-                      );
-                    };
-
-                    return (
-                      <div
-                        key={p.id}
-                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-bold text-stone-900">
-                              {p.numero_recibo || '--'}
-                            </span>
-                            {p.esPersonalizado ? (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold uppercase">
-                                Concepto Personalizado
-                              </span>
-                            ) : p.tipo_comprobante === 'recibo_sin_valor_fiscal' ? (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold uppercase">
-                                Recibo de Agua
-                              </span>
-                            ) : (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold uppercase">
-                                Factura de Agua
-                              </span>
-                            )}
-                            <span className="font-semibold text-stone-800">{p.descripcionConcepto}</span>
-                          </div>
-                          <div className="text-[11px] text-stone-500 flex flex-wrap gap-x-3">
-                            <span>Fecha: {p.fecha_pago}</span>
-                            <span className="uppercase">Método: {p.metodo_pago}</span>
-                            <span>Cobrador: {p.cobradorNombre}</span>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-3 self-end sm:self-auto">
-                          <span className="font-black text-emerald-700 text-sm tabular-nums">
-                            {formatGs(p.monto)}
-                          </span>
+                        <div className="flex items-center gap-1.5">
+                          {/* Botón Descargar Ticket 80mm / Recibo de Pago PDF */}
                           <button
                             type="button"
-                            onClick={handleDescargarPagoMedidor}
-                            title="Descargar Comprobante PDF"
-                            className="p-2 text-stone-700 hover:text-stone-900 hover:bg-stone-100 rounded-lg border border-stone-200 cursor-pointer"
+                            onClick={() => handleDescargarBoleta(f)}
+                            title={
+                              f.estado === 'pagada'
+                                ? 'Descargar Recibo de Pago PDF'
+                                : 'Descargar Ticket 80mm PDF'
+                            }
+                            aria-label={
+                              f.estado === 'pagada'
+                                ? `Descargar Recibo de Pago PDF período ${f.periodo_facturado}`
+                                : `Descargar Ticket 80mm PDF período ${f.periodo_facturado}`
+                            }
+                            className="p-2 text-stone-600 hover:text-stone-900 hover:bg-stone-100 rounded-lg border border-stone-200 cursor-pointer"
                           >
                             <FileDown className="w-4 h-4" />
                           </button>
+
+                          {/* Botón Cobrar en Caja (Total o Parcial) */}
+                          {f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada' && (
+                            <button
+                              type="button"
+                              disabled={guardandoCobro || procesandoReconexion}
+                              onClick={() => abrirModalCobro(f)}
+                              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs rounded-lg shadow-xs flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <DollarSign className="w-4 h-4" />
+                              <span>Cobrar</span>
+                            </button>
+                          )}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             </div>
           </div>
         </div>

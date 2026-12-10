@@ -756,3 +756,78 @@ test('8. registrarCobroAsync avanza cuotas_pagadas de otros_trabajos solo al can
   assert.equal(planActual.cuotas_pagadas, 2);
   assert.equal(planActual.estado, 'completado');
 });
+
+test('9. Medidor 6: cobro de 3 cuotas con recibo_sin_valor_fiscal avanza cuotas_pagadas a 3/completado, trigger SQL no filtra tipo_comprobante y OtrosTrabajosView muestra Completado', async () => {
+  db.clearData();
+  const mock = createStatefulSupabaseMock();
+  await db.loadFromSupabase({ clientOverride: mock.client, force: true });
+
+  // A) Verificar que procesar_pago_factura en supabase/schema.sql actualiza planes_financiamiento sin condicionar a tipo_comprobante
+  const fnMatch = SCHEMA_SQL.match(/CREATE OR REPLACE FUNCTION public\.procesar_pago_factura\(\)[\s\S]*?\$\$;/);
+  assert.ok(fnMatch, 'Debe existir procesar_pago_factura en SCHEMA_SQL');
+  assert.match(fnMatch![0], /UPDATE public\.planes_financiamiento/);
+  assert.equal(/tipo_comprobante\s*=\s*'factura_legal'/.test(fnMatch![0]), false);
+
+  // B) Caso Medidor 6: Plan de Otros Trabajos en 3 cuotas cobradas todas con recibo_sin_valor_fiscal
+  const plan = await db.agregarPlanOtrosTrabajosAsync(
+    {
+      medidor_id: MEDIDOR_ID,
+      cliente_id: CLIENTE_ID,
+      descripcion: 'Reparación de cañería Medidor 6',
+      monto_total: 150000,
+      cantidad_cuotas: 3,
+      periodo_inicio: '2026-11',
+      registrado_por: ADMIN_USER_ID,
+    },
+    { clientOverride: mock.client }
+  );
+
+  const periodos = [
+    { cons: '2026-10', fac: '2026-11', lec: 5, fecha: '2026-10-31', recibo: '001-002-0001' },
+    { cons: '2026-11', fac: '2026-12', lec: 10, fecha: '2026-11-30', recibo: '001-002-0002' },
+    { cons: '2026-12', fac: '2027-01', lec: 15, fecha: '2026-12-31', recibo: '001-002-0003' },
+  ];
+
+  for (let i = 0; i < periodos.length; i++) {
+    const item = periodos[i];
+    db.registrarLectura({
+      numeroMedidor: 3,
+      lecturaActual: item.lec,
+      fechaLectura: item.fecha,
+      fotoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      estado: 'confirmada',
+    });
+    const gen = await db.generarFacturaIndividualAsync({
+      numeroMedidor: 3,
+      periodoConsumo: item.cons,
+      periodoFacturado: item.fac,
+    });
+    const detTrab = gen.detalles.find((d) => d.concepto === 'otros_trabajos');
+    assert.ok(detTrab, `Factura ${item.fac} debe incluir cuota ${i + 1} de 3`);
+
+    const resCobro = await db.registrarCobroAsync({
+      facturaId: gen.factura.id,
+      monto: gen.factura.total,
+      metodoPago: 'efectivo',
+      tipoComprobante: 'recibo_sin_valor_fiscal',
+      numeroRecibo: item.recibo,
+      cobradorId: ADMIN_USER_ID,
+    });
+    assert.equal(resCobro.pago.tipo_comprobante, 'recibo_sin_valor_fiscal');
+    assert.equal(resCobro.pago.factura_id, gen.factura.id);
+
+    const planEnMemoria = db.getPlanesFinanciamiento().find((p) => p.id === plan.id)!;
+    assert.equal(planEnMemoria.cuotas_pagadas, i + 1);
+    assert.equal(planEnMemoria.estado, i === 2 ? 'completado' : 'activo');
+  }
+
+  // C) Si el plan en memoria/BD tuviera cuotas_pagadas >= cantidad_cuotas con estado aún en 'activo',
+  // getPlanesOtrosTrabajosEnriquecidos debe devolver estado 'completado' y OtrosTrabajosView mostrarlo como Completado
+  const planFinal = db.getPlanesFinanciamiento().find((p) => p.id === plan.id)!;
+  planFinal.estado = 'activo';
+  const enriquecidos = db.getPlanesOtrosTrabajosEnriquecidos({ estado: 'todos' });
+  const itemEnriquecido = enriquecidos.find((p) => p.id === plan.id);
+  assert.ok(itemEnriquecido);
+  assert.equal(itemEnriquecido.estado, 'completado');
+});
+

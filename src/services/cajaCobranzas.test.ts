@@ -654,5 +654,67 @@ test('9. Navegación Medidores -> Cobrar -> CajaCobranzasView selecciona automá
   assert.match(cajaSrc, /onClearInitialMedidor\?\.\(\)/);
 });
 
+test('10. CajaCobranzasView ordena Datos del Medidor arriba -> Historial de Pagos en el medio -> Boletas abajo, y descarga Ticket 80mm en la lista de boletas', () => {
+  db.clearData();
+
+  const cli = db.agregarCliente({
+    nombre_completo: 'Titular Orden Caja',
+    documento: '9988776',
+    direccion: 'Calle Principal 123',
+    telefono: '0981998877',
+    email: 'orden@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 321,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Calle Principal 123',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      AuthProvider,
+      null,
+      React.createElement(CajaCobranzasView, {
+        initialMedidorId: med.id,
+        onClearInitialMedidor: () => {},
+      })
+    )
+  );
+
+  // 1) Datos del Medidor intactos (Titular, C.I., Dirección, Zona, Deuda Total)
+  assert.ok(html.includes('Titular del Contrato'));
+  assert.ok(html.includes('C.I. / RUC:'));
+  assert.ok(html.includes('Dirección del Medidor'));
+  assert.ok(html.includes('Zona: Centro'));
+  assert.ok(html.includes('Deuda Total:'));
+
+  // 2) Layout responsivo (1/3 izquierda Datos del Medidor, 2/3 derecha Historial arriba + Boletas abajo) y orden DOM para móvil
+  assert.ok(html.includes('grid grid-cols-1 lg:grid-cols-3'), 'Debe usar grid responsivo 1 columna móvil / 3 columnas desktop');
+  assert.ok(html.includes('lg:col-span-1'), 'Datos del Medidor debe ocupar 1/3 a la izquierda en desktop');
+  assert.ok(html.includes('lg:col-span-2'), 'Historial de Pagos + Boletas deben ocupar 2/3 a la derecha en desktop');
+
+  const idxDatos = html.indexOf('Unidad de Medición');
+  const idxDeuda = html.indexOf('Deuda Total:');
+  const idxHistorial = html.indexOf('Historial de Pagos — Medidor N° 321');
+  const idxBoletas = html.indexOf('Boletas del Medidor N° 321');
+
+  assert.ok(idxDatos > -1, 'Debe renderizar Datos del Medidor');
+  assert.ok(idxDeuda > idxDatos, 'Deuda Total debe estar dentro de Datos del Medidor');
+  assert.ok(idxHistorial > idxDeuda, 'Historial de Pagos debe ir después de Datos del Medidor');
+  assert.ok(idxBoletas > idxHistorial, 'Lista de Boletas debe ir debajo del Historial de Pagos');
+
+  // 3) Lista de boletas en CajaCobranzasView debe usar generarBoletaTermica80mm (no generarBoletaPDF)
+  const cajaSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/CajaCobranzasView.tsx'), 'utf8');
+  assert.equal(cajaSrc.includes('generarBoletaPDF'), false, 'CajaCobranzasView no debe importar ni llamar a generarBoletaPDF (A4)');
+  assert.ok(cajaSrc.includes('generarBoletaTermica80mm'), 'handleDescargarBoleta debe generar el Ticket de 80mm');
+  assert.ok(cajaSrc.includes('Ticket_80mm_'), 'Nombre de descarga debe corresponder al ticket de 80mm');
+});
+
+
 
 

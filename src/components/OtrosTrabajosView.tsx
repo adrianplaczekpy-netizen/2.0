@@ -196,10 +196,18 @@ export const OtrosTrabajosView: React.FC = () => {
     search: '',
   });
 
+  const obtenerEstadoRealPlan = (p: PlanFinanciamiento): 'activo' | 'completado' | 'anulado' => {
+    if (p.estado === 'anulado') return 'anulado';
+    if (p.estado === 'completado' || (p.cantidad_cuotas > 0 && p.cuotas_pagadas >= p.cantidad_cuotas)) {
+      return 'completado';
+    }
+    return 'activo';
+  };
+
   const resumenGlobal = useMemo(() => {
-    const planesActivos = todosPlanesOtrosTrabajos.filter((p) => p.estado === 'activo');
-    const planesCompletados = todosPlanesOtrosTrabajos.filter((p) => p.estado === 'completado');
-    const planesAnulados = todosPlanesOtrosTrabajos.filter((p) => p.estado === 'anulado');
+    const planesActivos = todosPlanesOtrosTrabajos.filter((p) => obtenerEstadoRealPlan(p) === 'activo');
+    const planesCompletados = todosPlanesOtrosTrabajos.filter((p) => obtenerEstadoRealPlan(p) === 'completado');
+    const planesAnulados = todosPlanesOtrosTrabajos.filter((p) => obtenerEstadoRealPlan(p) === 'anulado');
 
     const montoPendientePlanes = planesActivos.reduce(
       (acc, p) => acc + Math.max(0, (p.cantidad_cuotas - p.cuotas_pagadas) * p.monto_cuota),
@@ -757,6 +765,7 @@ export const OtrosTrabajosView: React.FC = () => {
             itemsListado.map((item) => {
               if (item.kind === 'plan') {
                 const p = item.plan;
+                const estadoPlan = obtenerEstadoRealPlan(p);
                 return (
                   <div
                     key={item.id}
@@ -776,7 +785,7 @@ export const OtrosTrabajosView: React.FC = () => {
                           <span>En Cuotas</span>
                         </span>
 
-                        {p.estado === 'activo' && (
+                        {estadoPlan === 'activo' && (
                           <span className="text-[10px] px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800 font-bold flex items-center gap-1">
                             <Clock className="w-3 h-3" />
                             <span>
@@ -785,7 +794,7 @@ export const OtrosTrabajosView: React.FC = () => {
                           </span>
                         )}
 
-                        {p.estado === 'completado' && (
+                        {estadoPlan === 'completado' && (
                           <span className="text-[10px] px-2 py-0.5 rounded-sm bg-blue-100 text-blue-800 font-bold flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>
@@ -794,7 +803,7 @@ export const OtrosTrabajosView: React.FC = () => {
                           </span>
                         )}
 
-                        {p.estado === 'anulado' && (
+                        {estadoPlan === 'anulado' && (
                           <span className="text-[10px] px-2 py-0.5 rounded-sm bg-red-100 text-red-800 font-bold flex items-center gap-1">
                             <Ban className="w-3 h-3" />
                             <span>Anulado</span>
@@ -827,7 +836,7 @@ export const OtrosTrabajosView: React.FC = () => {
                       <div className="text-right">
                         <div
                           className={`text-base font-black ${
-                            p.estado === 'anulado' ? 'text-stone-400 line-through' : 'text-stone-900'
+                            estadoPlan === 'anulado' ? 'text-stone-400 line-through' : 'text-stone-900'
                           }`}
                         >
                           {formatGs(p.monto_total)}
@@ -837,7 +846,7 @@ export const OtrosTrabajosView: React.FC = () => {
                         </span>
                       </div>
 
-                      {p.estado === 'activo' && (
+                      {estadoPlan === 'activo' && (
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"

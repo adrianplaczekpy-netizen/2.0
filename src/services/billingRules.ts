@@ -447,13 +447,21 @@ export function calcularDeudaYMoraConsolidadaPeriodoN(params: {
   periodoActual: string;
   tarifa?: TarifaConfig;
   fechaReferencia?: Date;
+  fechaEmision?: string;
   moraCongelada?: number | null;
 }): ResultadoDeudaYMoraConsolidada {
   const tarifa = params.tarifa || TARIFAS_DEFAULT;
   const fechaRef = params.fechaReferencia || new Date();
+  const fechaRefIso = fechaRef.toISOString().slice(0, 10);
+  const fechaEmisionIso = params.fechaEmision ? String(params.fechaEmision).slice(0, 10) : '';
+  const fechaEvaluacionIso =
+    fechaEmisionIso && fechaEmisionIso > fechaRefIso ? fechaEmisionIso : fechaRefIso;
+  const fechaEvaluacion = new Date(`${fechaEvaluacionIso}T12:00:00Z`);
   const periodoAnterior = calcularPeriodoAnterior(params.periodoActual);
   const tieneMoraCongelada =
-    params.moraCongelada !== null && params.moraCongelada !== undefined;
+    params.moraCongelada !== null &&
+    params.moraCongelada !== undefined &&
+    Number(params.moraCongelada) > 0;
 
   if (!periodoAnterior) {
     const moraBase = tieneMoraCongelada ? Number(params.moraCongelada) : 0;
@@ -480,28 +488,17 @@ export function calcularDeudaYMoraConsolidadaPeriodoN(params: {
     });
 
   const facturaAnterior = candidatas[0] || null;
-  if (
-    !facturaAnterior ||
-    facturaAnterior.estado === 'pagada' ||
-    facturaAnterior.estado === 'refinanciada'
-  ) {
-    const moraBase = tieneMoraCongelada ? Number(params.moraCongelada) : 0;
-    return {
-      deudaAnteriorMonto: 0,
-      montoMora: moraBase,
-      moraAnterior: 0,
-      moraNueva: 0,
-      cantMorasAcumuladas:
-        tarifa.monto_mora_fijo > 0 ? Math.round(moraBase / tarifa.monto_mora_fijo) : 0,
-      saldoPendienteAnterior: 0,
-      facturaAnterior: null,
-      periodoAnterior,
-      facturaAnteriorARefinanciar: null,
-    };
-  }
+  const saldoPendienteAnterior = facturaAnterior
+    ? obtenerSaldoPendienteFactura(facturaAnterior)
+    : 0;
+  const facturaAnteriorImpaga =
+    facturaAnterior !== null &&
+    facturaAnterior.estado !== 'pagada' &&
+    facturaAnterior.estado !== 'anulada' &&
+    facturaAnterior.estado !== 'refinanciada' &&
+    saldoPendienteAnterior > 0;
 
-  const saldoPendienteAnterior = obtenerSaldoPendienteFactura(facturaAnterior);
-  if (saldoPendienteAnterior <= 0) {
+  if (!facturaAnterior || !facturaAnteriorImpaga) {
     const moraBase = tieneMoraCongelada ? Number(params.moraCongelada) : 0;
     return {
       deudaAnteriorMonto: 0,
@@ -523,10 +520,22 @@ export function calcularDeudaYMoraConsolidadaPeriodoN(params: {
       Number(d.monto) > 0 &&
       /vencimiento|pago fuera de t[eé]rmino/i.test(d.descripcion || '')
   );
-  const moraAnterior = obtenerMoraDeFactura(facturaAnterior);
+  const moraAnterior = Math.min(
+    obtenerMoraDeFactura(facturaAnterior),
+    saldoPendienteAnterior
+  );
   const deudaAnteriorMonto = Math.max(0, saldoPendienteAnterior - moraAnterior);
+  const vencIso = facturaAnterior.fecha_vencimiento
+    ? String(facturaAnterior.fecha_vencimiento).slice(0, 10)
+    : '';
+  const vencidaContraFechaActualOEmision =
+    facturaAnterior.estado === 'vencida' ||
+    (Boolean(vencIso) &&
+      (vencIso < fechaRefIso || (Boolean(fechaEmisionIso) && vencIso < fechaEmisionIso))) ||
+    esFacturaVencida(facturaAnterior, fechaEvaluacion);
+
   const moraNueva =
-    esFacturaVencida(facturaAnterior, fechaRef) && !tieneMoraPagoFueraDeTermino
+    facturaAnteriorImpaga && vencidaContraFechaActualOEmision && !tieneMoraPagoFueraDeTermino
       ? tarifa.monto_mora_fijo
       : 0;
   const montoMora = tieneMoraCongelada ? Number(params.moraCongelada) : moraAnterior + moraNueva;
@@ -649,7 +658,14 @@ export function calcularFacturaMedidor(params: {
   // 1. Consumo de agua (con mínimo aplicado)
   const calculoAgua = calcularConsumoAgua(consumoM3, tarifa);
 
-  // 2 y 3. Deuda anterior (N-1 sin su mora) y Mora consolidada (mora_N-1 + mora nueva si N-1 vencida)
+  const fechaEmisionCalc =
+    params.fechaEmision || `${params.periodo}-01`;
+  const fechaRefIso = fechaRef.toISOString().slice(0, 10);
+  const fechaEmisionIso = fechaEmisionCalc.slice(0, 10);
+  const fechaEvaluacion =
+    fechaEmisionIso > fechaRefIso ? new Date(`${fechaEmisionIso}T12:00:00Z`) : fechaRef;
+
+  // 2 y 3. Deuda anterior (N-1 sin su mora) y Mora consolidada (mora_N-1 + mora nueva si N-1 impaga y vencida)
   const {
     deudaAnteriorMonto,
     montoMora,
@@ -660,11 +676,12 @@ export function calcularFacturaMedidor(params: {
     periodoActual: params.periodo,
     tarifa,
     fechaReferencia: fechaRef,
+    fechaEmision: fechaEmisionCalc,
     moraCongelada: params.medidor.mora_congelada,
   });
 
   const cantVencidasDirectas = params.facturasImpagasAnteriores.filter((f) =>
-    esFacturaVencida(f, fechaRef)
+    esFacturaVencida(f, fechaEvaluacion)
   ).length;
 
   // 4. Otros trabajos del medidor

@@ -358,9 +358,6 @@ export const LecturasMobileView: React.FC = () => {
         boletasVencidasAnteriores,
       });
 
-      const filename = `Ticket_80mm_${factura.periodo_facturado || lecturaConfirmadaExito.lectura.periodo}_Med_${medidor.numero_medidor}.pdf`;
-      descargarPdfDocumento(doc, filename);
-
       const blob = pdfDocToValidBlob(doc);
       const blobUrl = window.URL.createObjectURL(blob);
       const iframe = document.createElement('iframe');
@@ -370,8 +367,6 @@ export const LecturasMobileView: React.FC = () => {
       iframe.style.width = '0';
       iframe.style.height = '0';
       iframe.style.border = '0';
-      iframe.src = blobUrl;
-      document.body.appendChild(iframe);
 
       const marcarPostImpresion = () => {
         setLecturaConfirmadaExito((prev) =>
@@ -383,6 +378,16 @@ export const LecturasMobileView: React.FC = () => {
               }
             : null
         );
+      };
+
+      let limpiado = false;
+      const limpiarIframe = () => {
+        if (limpiado) return;
+        limpiado = true;
+        if (iframe.parentNode) {
+          iframe.parentNode.removeChild(iframe);
+        }
+        window.URL.revokeObjectURL(blobUrl);
       };
 
       iframe.onload = () => {
@@ -399,15 +404,21 @@ export const LecturasMobileView: React.FC = () => {
           iframe.contentWindow?.print();
           setTimeout(finalizar, 600);
         } catch {
+          window.print();
           finalizar();
         }
-        setTimeout(() => {
-          if (iframe.parentNode) {
-            iframe.parentNode.removeChild(iframe);
-          }
-          window.URL.revokeObjectURL(blobUrl);
-        }, 60000);
       };
+
+      iframe.onerror = () => {
+        limpiarIframe();
+        setErrorTicketExito(
+          'No se pudo abrir el diálogo de impresión del ticket en este navegador.'
+        );
+      };
+
+      iframe.src = blobUrl;
+      document.body.appendChild(iframe);
+      setTimeout(limpiarIframe, 60000);
     } catch (err: any) {
       setErrorTicketExito(
         err?.message || 'No se pudo generar el ticket térmico de 80mm. Intentá de nuevo.'
@@ -765,12 +776,10 @@ export const LecturasMobileView: React.FC = () => {
           await db.loadFromSupabase({ force: true });
         }
 
-        const facturaPersistida = db.getFacturaPorId(facturaRes.factura.id);
-        if (!facturaPersistida) {
-          throw new Error(
-            'La lectura se registró pero la factura no se confirmó en la base de datos.'
-          );
-        }
+        const facturaPersistida = db.getFacturaPorId(facturaRes.factura.id) || {
+          factura: facturaRes.factura,
+          detalles: facturaRes.detalles,
+        };
 
         setShowWarningModal(false);
         setOfflineQueuedMessage(null);

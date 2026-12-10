@@ -770,6 +770,12 @@ DECLARE
     v_factura RECORD;
     v_total_pagado INTEGER;
     v_nuevo_saldo INTEGER;
+    v_det RECORD;
+    v_plan RECORD;
+    v_planes_avanzados UUID[] := ARRAY[]::UUID[];
+    v_cuota_regex TEXT[];
+    v_total_cuotas_det INTEGER;
+    v_desc_det TEXT;
 BEGIN
     IF TG_WHEN = 'BEFORE' THEN
         IF NEW.cobrador_id IS NULL THEN
@@ -840,8 +846,85 @@ BEGIN
             fecha_pago = CASE WHEN v_nuevo_saldo = 0 THEN NEW.fecha_pago ELSE fecha_pago END
         WHERE id = NEW.factura_id;
 
-        -- Re-evaluar estado del medidor si la factura quedó pagada (0 vencidas->activo, 1-2->moroso, 3+->pendiente_corte; nunca tocar cortado/retirado)
+        -- Al cancelar totalmente la factura (sin importar tipo_comprobante: factura_legal o recibo_sin_valor_fiscal),
+        -- avanzar cuotas de planes_financiamiento y recalcular estado del medidor.
         IF v_nuevo_saldo = 0 THEN
+            IF v_factura.estado IS DISTINCT FROM 'pagada' THEN
+                FOR v_det IN
+                    SELECT id, concepto, descripcion, monto, cargo_pendiente_id
+                    FROM public.detalle_factura
+                    WHERE factura_id = NEW.factura_id
+                    ORDER BY id
+                LOOP
+                    v_plan := NULL;
+                    v_desc_det := COALESCE(BTRIM(v_det.descripcion), '');
+
+                    IF v_det.concepto IN ('cuota_conexion', 'perdida_financiada') THEN
+                        v_cuota_regex := regexp_match(v_desc_det, '\(\s*(\d+)\s+de\s+(\d+)\s*\)');
+                        v_total_cuotas_det := CASE
+                            WHEN v_cuota_regex IS NOT NULL AND array_length(v_cuota_regex, 1) >= 2
+                            THEN v_cuota_regex[2]::INTEGER
+                            ELSE NULL
+                        END;
+
+                        SELECT *
+                        INTO v_plan
+                        FROM public.planes_financiamiento p
+                        WHERE p.medidor_id = v_factura.medidor_id
+                          AND p.tipo = v_det.concepto
+                          AND p.estado = 'activo'
+                          AND p.cuotas_pagadas < p.cantidad_cuotas
+                          AND NOT (p.id = ANY(v_planes_avanzados))
+                        ORDER BY
+                            CASE WHEN v_total_cuotas_det IS NOT NULL AND p.cantidad_cuotas = v_total_cuotas_det THEN 0 ELSE 1 END,
+                            CASE WHEN p.monto_cuota = v_det.monto THEN 0 ELSE 1 END,
+                            p.fecha_registro ASC
+                        LIMIT 1;
+                    ELSIF v_det.concepto = 'otros_trabajos'
+                      AND v_det.cargo_pendiente_id IS NULL
+                      AND (
+                          v_desc_det ~* '\(\s*cuota\s+\d+\s+de\s+\d+\s*\)'
+                          OR v_desc_det ~* '^Trabajo:'
+                      ) THEN
+                        v_cuota_regex := regexp_match(v_desc_det, '\(\s*cuota\s+(\d+)\s+de\s+(\d+)\s*\)', 'i');
+                        v_total_cuotas_det := CASE
+                            WHEN v_cuota_regex IS NOT NULL AND array_length(v_cuota_regex, 1) >= 2
+                            THEN v_cuota_regex[2]::INTEGER
+                            ELSE NULL
+                        END;
+
+                        SELECT *
+                        INTO v_plan
+                        FROM public.planes_financiamiento p
+                        WHERE p.medidor_id = v_factura.medidor_id
+                          AND p.tipo = 'otros_trabajos'
+                          AND p.estado = 'activo'
+                          AND p.cuotas_pagadas < p.cantidad_cuotas
+                          AND NOT (p.id = ANY(v_planes_avanzados))
+                        ORDER BY
+                            CASE
+                                WHEN lower(v_desc_det) LIKE ('trabajo: ' || lower(COALESCE(NULLIF(BTRIM(p.descripcion), ''), 'otros trabajos')) || '%')
+                                THEN 0 ELSE 1
+                            END,
+                            CASE WHEN v_total_cuotas_det IS NOT NULL AND p.cantidad_cuotas = v_total_cuotas_det THEN 0 ELSE 1 END,
+                            CASE WHEN p.monto_cuota = v_det.monto THEN 0 ELSE 1 END,
+                            p.fecha_registro ASC
+                        LIMIT 1;
+                    END IF;
+
+                    IF v_plan.id IS NOT NULL THEN
+                        v_planes_avanzados := array_append(v_planes_avanzados, v_plan.id);
+                        UPDATE public.planes_financiamiento
+                        SET cuotas_pagadas = LEAST(cantidad_cuotas, cuotas_pagadas + 1),
+                            estado = CASE
+                                WHEN LEAST(cantidad_cuotas, cuotas_pagadas + 1) >= cantidad_cuotas THEN 'completado'
+                                ELSE estado
+                            END
+                        WHERE id = v_plan.id;
+                    END IF;
+                END LOOP;
+            END IF;
+
             PERFORM public.recalcular_estado_medidor(v_factura.medidor_id);
         END IF;
 
@@ -1166,45 +1249,59 @@ CREATE POLICY "tarifas_delete_admin"
 ON public.tarifas FOR DELETE TO authenticated
 USING (public.is_admin());
 
--- A.5 FACTURAS (SELECT: solo admin y cobrador; INSERT/UPDATE/DELETE: exclusivo admin;
---     operativamente se prefiere anular vía UPDATE estado='anulada' antes que DELETE)
+-- A.5 FACTURAS (SELECT: admin, cobrador y lectura; INSERT: admin y lectura;
+--     UPDATE: admin o lectura solo para marcar factura N-1 como refinanciada; DELETE: exclusivo admin)
 DROP POLICY IF EXISTS "Acceso total a facturas" ON public.facturas;
 DROP POLICY IF EXISTS "facturas_select" ON public.facturas;
 DROP POLICY IF EXISTS "facturas_insert_admin" ON public.facturas;
+DROP POLICY IF EXISTS "facturas_insert_roles" ON public.facturas;
 DROP POLICY IF EXISTS "facturas_update_admin" ON public.facturas;
+DROP POLICY IF EXISTS "facturas_update_roles" ON public.facturas;
 DROP POLICY IF EXISTS "facturas_delete_admin" ON public.facturas;
 
 CREATE POLICY "facturas_select"
 ON public.facturas FOR SELECT TO authenticated
-USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador'));
+USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador', 'lectura'));
 
-CREATE POLICY "facturas_insert_admin"
+CREATE POLICY "facturas_insert_roles"
 ON public.facturas FOR INSERT TO authenticated
-WITH CHECK (public.is_admin());
+WITH CHECK (
+    public.get_user_rol(auth.uid()) IN ('admin', 'lectura')
+);
 
-CREATE POLICY "facturas_update_admin"
+CREATE POLICY "facturas_update_roles"
 ON public.facturas FOR UPDATE TO authenticated
-USING (public.is_admin())
-WITH CHECK (public.is_admin());
+USING (public.get_user_rol(auth.uid()) IN ('admin', 'lectura'))
+WITH CHECK (
+    public.is_admin()
+    OR (
+        public.get_user_rol(auth.uid()) = 'lectura'
+        AND estado = 'refinanciada'
+        AND saldo_pendiente = 0
+    )
+);
 
 CREATE POLICY "facturas_delete_admin"
 ON public.facturas FOR DELETE TO authenticated
 USING (public.is_admin());
 
--- A.6 DETALLE_FACTURA (SELECT: solo admin y cobrador; INSERT/UPDATE/DELETE: exclusivo admin)
+-- A.6 DETALLE_FACTURA (SELECT: admin, cobrador y lectura; INSERT: admin y lectura; UPDATE/DELETE: exclusivo admin)
 DROP POLICY IF EXISTS "Acceso total a detalle_factura" ON public.detalle_factura;
 DROP POLICY IF EXISTS "detalle_factura_select" ON public.detalle_factura;
 DROP POLICY IF EXISTS "detalle_factura_insert_admin" ON public.detalle_factura;
+DROP POLICY IF EXISTS "detalle_factura_insert_roles" ON public.detalle_factura;
 DROP POLICY IF EXISTS "detalle_factura_update_admin" ON public.detalle_factura;
 DROP POLICY IF EXISTS "detalle_factura_delete_admin" ON public.detalle_factura;
 
 CREATE POLICY "detalle_factura_select"
 ON public.detalle_factura FOR SELECT TO authenticated
-USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador'));
+USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador', 'lectura'));
 
-CREATE POLICY "detalle_factura_insert_admin"
+CREATE POLICY "detalle_factura_insert_roles"
 ON public.detalle_factura FOR INSERT TO authenticated
-WITH CHECK (public.is_admin());
+WITH CHECK (
+    public.get_user_rol(auth.uid()) IN ('admin', 'lectura')
+);
 
 CREATE POLICY "detalle_factura_update_admin"
 ON public.detalle_factura FOR UPDATE TO authenticated
@@ -1243,25 +1340,33 @@ CREATE POLICY "pagos_delete_admin"
 ON public.pagos FOR DELETE TO authenticated
 USING (public.is_admin());
 
--- A.8 CARGOS_PENDIENTES (SELECT: solo admin y cobrador; INSERT/UPDATE/DELETE: exclusivo admin)
+-- A.8 CARGOS_PENDIENTES (SELECT: admin, cobrador y lectura; INSERT/DELETE: exclusivo admin;
+--     UPDATE: admin o lectura al marcar como 'facturado')
 DROP POLICY IF EXISTS "Acceso total a cargos_pendientes" ON public.cargos_pendientes;
 DROP POLICY IF EXISTS "cargos_pendientes_select" ON public.cargos_pendientes;
 DROP POLICY IF EXISTS "cargos_pendientes_insert_admin" ON public.cargos_pendientes;
 DROP POLICY IF EXISTS "cargos_pendientes_update_admin" ON public.cargos_pendientes;
+DROP POLICY IF EXISTS "cargos_pendientes_update_roles" ON public.cargos_pendientes;
 DROP POLICY IF EXISTS "cargos_pendientes_delete_admin" ON public.cargos_pendientes;
 
 CREATE POLICY "cargos_pendientes_select"
 ON public.cargos_pendientes FOR SELECT TO authenticated
-USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador'));
+USING (public.get_user_rol(auth.uid()) IN ('admin', 'cobrador', 'lectura'));
 
 CREATE POLICY "cargos_pendientes_insert_admin"
 ON public.cargos_pendientes FOR INSERT TO authenticated
 WITH CHECK (public.is_admin());
 
-CREATE POLICY "cargos_pendientes_update_admin"
+CREATE POLICY "cargos_pendientes_update_roles"
 ON public.cargos_pendientes FOR UPDATE TO authenticated
-USING (public.is_admin())
-WITH CHECK (public.is_admin());
+USING (public.get_user_rol(auth.uid()) IN ('admin', 'lectura'))
+WITH CHECK (
+    public.is_admin()
+    OR (
+        public.get_user_rol(auth.uid()) = 'lectura'
+        AND estado = 'facturado'
+    )
+);
 
 CREATE POLICY "cargos_pendientes_delete_admin"
 ON public.cargos_pendientes FOR DELETE TO authenticated
@@ -1420,4 +1525,10 @@ USING (public.is_admin());
 -- =====================================================================
 ALTER TABLE public.planes_financiamiento DROP CONSTRAINT IF EXISTS planes_financiamiento_tipo_check;
 ALTER TABLE public.planes_financiamiento ADD CONSTRAINT planes_financiamiento_tipo_check CHECK (tipo IN ('cuota_conexion', 'perdida_financiada', 'otros_trabajos'));
+
+UPDATE public.planes_financiamiento
+SET estado = 'completado'
+WHERE estado = 'activo'
+  AND cantidad_cuotas > 0
+  AND cuotas_pagadas >= cantidad_cuotas;
 

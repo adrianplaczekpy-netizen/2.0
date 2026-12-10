@@ -6,7 +6,6 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/database';
 import { formatGs } from '../services/billingRules';
-import { descargarBoletaServer, imprimirBoletaServer } from '../services/apiPdfService';
 import {
   descargarPdfDocumento,
   generarBoletaTermica80mm,
@@ -311,119 +310,42 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
         pagoPers.concepto_personalizado || pagoPers.descripcionConcepto || 'COBRO PERSONALIZADO',
     });
 
-  const obtenerUltimoPagoParaComprobante = () => {
-    const pagosFac = db
-      .getPagosPorFactura(factura.id)
-      .slice()
-      .sort((a, b) => (b.fecha_pago || '').localeCompare(a.fecha_pago || ''));
-    return pagosFac[0];
+  const construirTicket80mmDoc = () => {
+    const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
+    const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
+      facturasMedidor,
+      factura
+    );
+
+    return generarBoletaTermica80mm({
+      factura,
+      cliente,
+      medidor,
+      detalles: factura.detalles,
+      facturasMedidor,
+      boletasVencidasAnteriores,
+    });
   };
 
-  const handleDescargarPDF = async () => {
+  const handleDescargarTicket = () => {
     setGeneratingPdf(true);
     setLocalError(null);
     try {
-      if (factura.estado === 'pagada') {
-        const ultimoPago = obtenerUltimoPagoParaComprobante();
-        const doc = generarComprobantePagoPDF({
-          factura,
-          cliente,
-          medidor,
-          pago: ultimoPago,
-          detalles: factura.detalles,
-          tarifa: db.getTarifasVigentes(),
-          cobradorNombre: ultimoPago?.cobradorNombre || user?.nombre || 'Caja Central',
-          saldoRestante: 0,
-          tipoComprobante: ultimoPago?.tipo_comprobante,
-          esConceptoPersonalizado: ultimoPago?.es_concepto_personalizado,
-          conceptoPersonalizado: ultimoPago?.concepto_personalizado || undefined,
-        });
-        const recTag = ultimoPago?.numero_recibo || factura.periodo_facturado;
-        descargarPdfDocumento(doc, `Recibo_${recTag}_Med_${medidor.numero_medidor}.pdf`);
-      } else {
-        const filename = `Boleta_${factura.periodo_facturado}_Med_${medidor.numero_medidor}.pdf`;
-        await descargarBoletaServer(factura.id, filename);
-      }
-    } catch (err: any) {
-      setLocalError(err?.message || 'No se pudo generar el PDF.');
-    } finally {
-      setGeneratingPdf(false);
-    }
-  };
-
-  const handleImprimir = async () => {
-    setGeneratingPdf(true);
-    setLocalError(null);
-    try {
-      if (factura.estado === 'pagada') {
-        const ultimoPago = obtenerUltimoPagoParaComprobante();
-        const doc = generarComprobantePagoPDF({
-          factura,
-          cliente,
-          medidor,
-          pago: ultimoPago,
-          detalles: factura.detalles,
-          tarifa: db.getTarifasVigentes(),
-          cobradorNombre: ultimoPago?.cobradorNombre || user?.nombre || 'Caja Central',
-          saldoRestante: 0,
-          tipoComprobante: ultimoPago?.tipo_comprobante,
-          esConceptoPersonalizado: ultimoPago?.es_concepto_personalizado,
-          conceptoPersonalizado: ultimoPago?.concepto_personalizado || undefined,
-        });
-        const blob = pdfDocToValidBlob(doc);
-        const blobUrl = window.URL.createObjectURL(blob);
-        const iframe = document.createElement('iframe');
-        iframe.style.position = 'fixed';
-        iframe.style.right = '0';
-        iframe.style.bottom = '0';
-        iframe.style.width = '0';
-        iframe.style.height = '0';
-        iframe.style.border = '0';
-        iframe.src = blobUrl;
-        document.body.appendChild(iframe);
-        iframe.onload = () => {
-          try {
-            iframe.contentWindow?.focus();
-            iframe.contentWindow?.print();
-          } catch {
-            window.print();
-          }
-          setTimeout(() => {
-            document.body.removeChild(iframe);
-            window.URL.revokeObjectURL(blobUrl);
-          }, 60000);
-        };
-      } else {
-        await imprimirBoletaServer(factura.id);
-      }
-    } catch (err: any) {
-      setLocalError(err?.message || 'No se pudo imprimir la boleta.');
-    } finally {
-      setGeneratingPdf(false);
-    }
-  };
-
-  const handleImprimirTicket80mm = () => {
-    setGeneratingPdf(true);
-    setLocalError(null);
-    try {
-      const facturasMedidor = db.getFacturasPorMedidor(medidor.id);
-      const boletasVencidasAnteriores = contarBoletasVencidasAnteriores(
-        facturasMedidor,
-        factura
-      );
-
-      const doc = generarBoletaTermica80mm({
-        factura,
-        cliente,
-        medidor,
-        detalles: factura.detalles,
-        facturasMedidor,
-        boletasVencidasAnteriores,
-      });
+      const doc = construirTicket80mmDoc();
       const filename = `Ticket_80mm_${factura.periodo_facturado}_Med_${medidor.numero_medidor}.pdf`;
       descargarPdfDocumento(doc, filename);
+    } catch (err: any) {
+      setLocalError(err?.message || 'No se pudo descargar el ticket PDF de 80mm.');
+    } finally {
+      setGeneratingPdf(false);
+    }
+  };
 
+  const handleImprimirTicket = () => {
+    setGeneratingPdf(true);
+    setLocalError(null);
+    try {
+      const doc = construirTicket80mmDoc();
       const blob = pdfDocToValidBlob(doc);
       const blobUrl = window.URL.createObjectURL(blob);
       const iframe = document.createElement('iframe');
@@ -440,7 +362,7 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
           iframe.contentWindow?.focus();
           iframe.contentWindow?.print();
         } catch {
-          // La descarga directa del ticket 80mm ya se ejecutó como respaldo
+          window.print();
         }
         setTimeout(() => {
           if (iframe.parentNode) {
@@ -450,7 +372,7 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
         }, 60000);
       };
     } catch (err: any) {
-      setLocalError(err?.message || 'No se pudo generar el ticket de 80mm.');
+      setLocalError(err?.message || 'No se pudo imprimir el ticket de 80mm.');
     } finally {
       setGeneratingPdf(false);
     }
@@ -1118,37 +1040,21 @@ export const FacturaDetalleModal: React.FC<FacturaDetalleModalProps> = ({
             <button
               type="button"
               disabled={generatingPdf}
-              onClick={handleImprimirTicket80mm}
-              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              {generatingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Receipt className="w-4 h-4" />}
-              <span>Imprimir Ticket 80mm</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={generatingPdf}
-              onClick={handleImprimir}
-              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 bg-stone-800 hover:bg-stone-900 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              {generatingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
-              <span>Imprimir</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={generatingPdf}
-              onClick={handleDescargarPDF}
+              onClick={handleDescargarTicket}
               className="min-h-[44px] flex-1 sm:flex-none px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {generatingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
-              <span>
-                {generatingPdf
-                  ? 'Generando...'
-                  : factura.estado === 'pagada'
-                    ? 'Recibo de Pago'
-                    : 'Descargar PDF'}
-              </span>
+              <span>{generatingPdf ? 'Generando...' : 'Descargar Ticket PDF'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={generatingPdf}
+              onClick={handleImprimirTicket}
+              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 bg-stone-800 hover:bg-stone-900 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {generatingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
+              <span>Imprimir Ticket</span>
             </button>
           </div>
         </div>

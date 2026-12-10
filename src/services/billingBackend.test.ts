@@ -3151,6 +3151,7 @@ test('35. generarComprobantePagoPDF genera recibo A5 vertical (148x210mm), sin m
     saldoRestante: 50000,
   });
   const parcialRaw = docParcial.output();
+  assert.equal(docParcial.getNumberOfPages(), 1, 'El cobro parcial debe caber en 1 sola hoja A5');
   assert.ok(parcialRaw.includes('PAGO PARCIAL'));
   assert.ok(parcialRaw.includes('Saldo pendiente:'));
   assert.ok(parcialRaw.includes('50.000 Gs.'));
@@ -3224,8 +3225,10 @@ test('35. generarComprobantePagoPDF genera recibo A5 vertical (148x210mm), sin m
       })
     )
   );
-  assert.ok(!modalHtml.includes('Recibo A5'), 'No debe existir el botón duplicado Recibo A5');
-  assert.ok(modalHtml.includes('Recibo de Pago'), 'El botón original debe mostrar Recibo de Pago para facturas pagadas');
+  assert.ok(!modalHtml.includes('Recibo A5'), 'No debe existir el botón Recibo A5');
+  assert.ok(!modalHtml.includes('Recibo de Pago'), 'No debe mostrar Recibo de Pago en la ficha original de la factura');
+  assert.ok(modalHtml.includes('Descargar Ticket PDF'), 'Debe mantener Descargar Ticket PDF incluso si está pagada');
+  assert.ok(modalHtml.includes('Imprimir Ticket'), 'Debe mantener Imprimir Ticket incluso si está pagada');
 });
 
 test('36. Numeración secuencial SET (001-002-XXXXXXX) es única e incremental en facturación mensual, individual y reconexión', async () => {
@@ -3780,7 +3783,7 @@ test('40. Historial de Pagos incluye factura_id = null y getUltimoPagoPorMedidor
   );
   assert.ok(htmlFact.includes('Acceso denegado'));
 
-  // FacturaDetalleModal: botón azul grande SIEMPRE para la boleta de agua ("Descargar PDF"),
+  // FacturaDetalleModal: botón azul grande SIEMPRE para el ticket 80mm de la boleta ("Descargar Ticket PDF"),
   // mientras el recuadro inferior mantiene el botón pequeño para descargar el Concepto Personalizado
   const htmlModal = renderToStaticMarkup(
     React.createElement(
@@ -3793,7 +3796,8 @@ test('40. Historial de Pagos incluye factura_id = null y getUltimoPagoPorMedidor
       })
     )
   );
-  assert.ok(htmlModal.includes('Descargar PDF'), 'El botón azul grande debe mantenerse exclusivo para la factura de agua');
+  assert.ok(htmlModal.includes('Descargar Ticket PDF'), 'El botón azul grande debe mantenerse exclusivo para descargar el ticket de la factura');
+  assert.ok(htmlModal.includes('Imprimir Ticket'), 'Debe renderizar el botón Imprimir Ticket');
   assert.ok(!htmlModal.includes('Recibo Personalizado'), 'El botón azul grande NO debe cambiar a Recibo Personalizado');
   assert.ok(htmlModal.includes('Cobros con Concepto Personalizado del Medidor'));
   assert.ok(htmlModal.includes('INSTALACIÓN DE LLAVE MAESTRA'));
@@ -4190,8 +4194,9 @@ test('50. generarBoletaTermica80mm genera ticket vertical 80mm completo sin dato
         })
       )
     );
-    assert.ok(html.includes('Imprimir Ticket 80mm'), 'FacturaDetalleModal debe renderizar el botón Imprimir Ticket 80mm');
-    assert.ok(html.includes('Descargar PDF'), 'FacturaDetalleModal debe conservar el botón Descargar PDF');
+    assert.ok(html.includes('Descargar Ticket PDF'), 'FacturaDetalleModal debe renderizar el botón Descargar Ticket PDF');
+    assert.ok(html.includes('Imprimir Ticket'), 'FacturaDetalleModal debe renderizar el botón Imprimir Ticket');
+    assert.ok(!html.includes('>Imprimir<'), 'FacturaDetalleModal no debe renderizar el botón genérico Imprimir A4');
   } finally {
     (db as any).getFacturaPorId = origGetFacturaPorId;
     (db as any).getPagosPorFactura = origGetPagosPorFactura;
@@ -5311,7 +5316,713 @@ test('59. Medidor 595: tras saldar boleta consolidada en enero, las boletas refi
   assert.ok(!rawFeb.includes('DESCONEXI'), 'Al estar al día no debe mostrar DESCONEXIÓN');
 });
 
+test('56. generarComprobantePagoPDF en Cobro Parcial (Factura Legal y Recibo) cabe en 1 sola hoja A5 sin desbordar de y=200mm ni llamar addPage', () => {
+  // Verificar estáticamente que generarComprobantePagoPDF no contiene llamadas a doc.addPage
+  const pdfSrc = fs.readFileSync('src/services/pdfService.ts', 'utf8');
+  const startFn = pdfSrc.indexOf('export function generarComprobantePagoPDF');
+  const endFn = pdfSrc.indexOf('function renderizarContenidoBoletaTermica80mm');
+  assert.ok(startFn > -1 && endFn > startFn);
+  const bodyFn = pdfSrc.slice(startFn, endFn);
+  assert.equal(bodyFn.includes('.addPage('), false, 'generarComprobantePagoPDF no debe llamar a doc.addPage()');
 
+  const cliLargo = {
+    id: 'cli-parcial-56',
+    nombre_completo: 'María Auxiliadora Fernández Villalba de Villamayor',
+    documento: '3.456.789',
+    direccion: 'Calle San Gabriel casi Ruta Mboi y, Compañía Itauguá Guazú Sector Norte',
+    telefono: '0981555666',
+    email: 'maria56@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const medLargo: Medidor = {
+    ...medidorBase,
+    id: 'med-parcial-56',
+    cliente_id: cliLargo.id,
+    numero_medidor: 595,
+  };
+  const facDensa: Factura = {
+    id: 'fac-parcial-56',
+    medidor_id: medLargo.id,
+    cliente_id: cliLargo.id,
+    periodo_consumo: '2026-12',
+    periodo_facturado: '2027-01',
+    fecha_emision: '2027-01-02',
+    fecha_vencimiento: '2027-01-31',
+    fecha_pago: '2027-01-15',
+    estado: 'pendiente',
+    total: 350000,
+    saldo_pendiente: 150000,
+    saldo: 150000,
+    monto_pagado: 200000,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 12,
+    consumo_m3: 24,
+    detalles: [
+      { id: 'd1', factura_id: 'fac-parcial-56', concepto: 'consumo_agua', descripcion: 'Consumo de agua potable (24 m³)', monto: 78000 },
+      { id: 'd2', factura_id: 'fac-parcial-56', concepto: 'deuda_anterior', descripcion: 'Deuda anterior período 2026-12', monto: 80000 },
+      { id: 'd3', factura_id: 'fac-parcial-56', concepto: 'mora', descripcion: 'Recargo por mora (2 boletas vencidas)', monto: 6000 },
+      { id: 'd4', factura_id: 'fac-parcial-56', concepto: 'otros_trabajos', descripcion: 'Reparación de cañería y llave de paso (Cuota 2 de 3)', monto: 50000 },
+      { id: 'd5', factura_id: 'fac-parcial-56', concepto: 'cuota_conexion', descripcion: 'Cuota de conexión domiciliaria (Cuota 3 de 20)', monto: 80000 },
+      { id: 'd6', factura_id: 'fac-parcial-56', concepto: 'perdida_financiada', descripcion: 'Pérdida financiada en cuotas (Cuota 1 de 4)', monto: 25000 },
+      { id: 'd7', factura_id: 'fac-parcial-56', concepto: 'reconexion', descripcion: 'Reconexión de suministro suspendido', monto: 25000 },
+      { id: 'd8', factura_id: 'fac-parcial-56', concepto: 'erssan', descripcion: 'Aporte Ley ERSSAN (2%)', monto: 6000 },
+    ],
+  };
 
+  const verificarA5UnaHoja = (doc: ReturnType<typeof generarComprobantePagoPDF>, etiqueta: string) => {
+    assert.equal(Math.round(doc.internal.pageSize.getWidth()), 148, `${etiqueta}: ancho A5`);
+    assert.equal(Math.round(doc.internal.pageSize.getHeight()), 210, `${etiqueta}: alto A5`);
+    assert.equal(doc.getNumberOfPages(), 1, `${etiqueta}: debe entrar en 1 sola página A5`);
+
+    const raw = doc.output();
+    assert.ok(raw.includes('TOTAL ABONADO:'), `${etiqueta}: falta TOTAL ABONADO`);
+    assert.ok(raw.includes('Saldo pendiente:'), `${etiqueta}: falta Saldo pendiente`);
+    assert.ok(raw.includes('todo de pago:') || raw.includes('Método de pago:') || raw.includes('M\\351todo de pago:'), `${etiqueta}: falta Método de pago`);
+    assert.ok(raw.includes('Cobrador / Cajero:'), `${etiqueta}: falta Cobrador / Cajero`);
+    assert.ok(raw.includes('Gracias por su pago!'), `${etiqueta}: falta pie ¡Gracias por su pago!`);
+    assert.ok(raw.includes('Regulado por ERSSAN'), `${etiqueta}: falta última línea del pie`);
+
+    // En coordenadas PDF, y=0 está abajo de la hoja (210mm = 595.28pt). Un margen inferior >= 10mm equivale a y_pt >= 28.34pt
+    const tdMatches = [...raw.matchAll(/(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Td/g)];
+    assert.ok(tdMatches.length > 0, `${etiqueta}: debe contener coordenadas de texto Td`);
+    const minPdfY = Math.min(...tdMatches.map((m) => Number(m[2])));
+    const maxYmm = 210 - (minPdfY * 25.4) / 72;
+    assert.ok(
+      maxYmm <= 200,
+      `${etiqueta}: el contenido llegó a y=${maxYmm.toFixed(2)}mm (> 200mm, invade margen inferior de 10mm)`
+    );
+  };
+
+  const docParcialLegal = generarComprobantePagoPDF({
+    factura: facDensa,
+    cliente: cliLargo,
+    medidor: medLargo,
+    tipoComprobante: 'factura_legal',
+    montoAbonado: 200000,
+    metodoPago: 'transferencia',
+    cobradorNombre: 'Ramona Benítez de Cáceres - Turno Mañana',
+    saldoRestante: 150000,
+  });
+  verificarA5UnaHoja(docParcialLegal, 'Cobro parcial Factura Legal (8 conceptos + IVA)');
+
+  const docParcialRecibo = generarComprobantePagoPDF({
+    factura: facDensa,
+    cliente: cliLargo,
+    medidor: medLargo,
+    tipoComprobante: 'recibo_sin_valor_fiscal',
+    numeroRecibo: '001-002-0042',
+    montoAbonado: 200000,
+    metodoPago: 'efectivo',
+    cobradorNombre: 'Ramona Benítez de Cáceres - Turno Mañana',
+    saldoRestante: 150000,
+  });
+  verificarA5UnaHoja(docParcialRecibo, 'Cobro parcial Recibo sin valor fiscal (8 conceptos)');
+});
+
+test('57. Regresión Medidor 595: mora de 3.000 Gs. se suma en Abril (2027-04) tras pago parcial de Marzo (2027-03) con saldo_pendiente 74.677, incluso con estado pendiente o mora_congelada=0, sin duplicar', async () => {
+  // Caso A: Cálculo directo en calcularFacturaIndividual (sin pasar fechaReferencia explícita y con estado='pendiente' + mora_congelada=0)
+  const med595: Medidor = {
+    ...medidorBase,
+    id: 'med-595-mora-parcial',
+    numero_medidor: 595,
+    estado: 'activo',
+    mora_congelada: 0,
+  };
+
+  const facMarzoParcialPendiente: Factura = {
+    id: 'fac-595-202703',
+    medidor_id: med595.id,
+    cliente_id: 'cli-test-01',
+    periodo_consumo: '2027-02',
+    periodo_facturado: '2027-03',
+    fecha_emision: '2027-03-01',
+    fecha_vencimiento: '2027-03-31',
+    estado: 'pendiente',
+    total: 114677,
+    monto_pagado: 40000,
+    saldo_pendiente: 74677,
+    saldo: 74677,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 5,
+    detalles: [
+      { id: 'd595-1', factura_id: 'fac-595-202703', concepto: 'consumo_agua', descripcion: 'Consumo de agua (10 m³)', monto: 40000 },
+      { id: 'd595-2', factura_id: 'fac-595-202703', concepto: 'deuda_anterior', descripcion: 'Deuda anterior (período 2027-02)', monto: 72428 },
+      { id: 'd595-3', factura_id: 'fac-595-202703', concepto: 'erssan', descripcion: 'ERSSAN 2%', monto: 2249 },
+    ],
+  };
+
+  const lecAbril: Lectura = {
+    id: 'lec-595-202703',
+    medidor_id: med595.id,
+    periodo: '2027-03',
+    fecha_lectura: '2027-03-28',
+    lectura_anterior: 100,
+    lectura_actual: 105,
+    consumo_m3: 5,
+    foto_medidor_url: 'https://example.com/595.jpg',
+    estado: 'confirmada',
+    registrado_por: 'lector-1',
+    fecha_registro: '2027-03-28',
+  };
+
+  const resAbril = calcularFacturaIndividual({
+    medidor: med595,
+    clienteId: 'cli-test-01',
+    periodo: '2027-04',
+    lecturaMes: lecAbril,
+    lecturasAnteriores: [],
+    facturasImpagasAnteriores: [facMarzoParcialPendiente],
+    cargosPendientes: [],
+    planesFinanciamiento: [],
+    correlativoPorMedidor: 6,
+  });
+
+  const detDeuda = resAbril.detalles.find((d) => d.concepto === 'deuda_anterior');
+  const detMora = resAbril.detalles.find((d) => d.concepto === 'mora');
+  assert.equal(detDeuda?.monto, 74677, 'Debe trasladar exactamente los 74.677 Gs. de saldo_pendiente');
+  assert.equal(detMora?.monto, 3000, 'Debe aplicar la mora de 3.000 Gs. aunque Marzo quedó pendiente tras pago parcial');
+  assert.match(detMora?.descripcion || '', /Recargo por mora/);
+
+  // Caso B: Flujo completo en DatabaseEngine (pago parcial -> generarFacturaIndividualAsync de 2027-04 sin fechaEmision explícita)
+  db.clearData();
+  const cli = db.agregarCliente({
+    nombre_completo: 'Cliente Medidor 595',
+    documento: '5950001',
+    direccion: 'San Gabriel 595',
+    telefono: '0981595595',
+    email: '595@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 595,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Lote 595',
+    zona: 'SAN GABRIEL',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+  med.mora_congelada = 0;
+
+  db.getFullData().facturas.push({
+    ...facMarzoParcialPendiente,
+    id: 'fac-db-595-202703',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    total: 114677,
+    monto_pagado: 0,
+    saldo_pendiente: 114677,
+    saldo: 114677,
+    detalles: facMarzoParcialPendiente.detalles!.map((d) => ({ ...d, factura_id: 'fac-db-595-202703' })),
+  });
+  db.getFullData().lecturas.push({
+    ...lecAbril,
+    id: 'lec-db-595-202703',
+    medidor_id: med.id,
+  });
+
+  // Pago parcial antes del vencimiento (2027-03-20): deja saldo_pendiente = 74.677 y estado = 'pendiente'
+  const cobroParcial = await db.registrarCobroAsync({
+    facturaId: 'fac-db-595-202703',
+    monto: 40000,
+    metodoPago: 'efectivo',
+    fechaPago: '2027-03-20',
+    numeroRecibo: '001-002-0595',
+    aplicarMoraDinamica: false,
+  });
+  assert.equal(cobroParcial.saldoRestante, 74677);
+  assert.equal(cobroParcial.factura?.estado, 'pendiente');
+
+  const genAbril = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 595,
+    periodoConsumo: '2027-03',
+    periodoFacturado: '2027-04',
+  });
+  assert.equal(genAbril.detalles.find((d) => d.concepto === 'deuda_anterior')?.monto, 74677);
+  assert.equal(genAbril.detalles.find((d) => d.concepto === 'mora')?.monto, 3000);
+
+  // Caso C: Si el pago parcial de Marzo YA fue fuera de término con mora dinámica aplicada (vencimiento 2027-03),
+  // NO debe duplicar otra mora de 3.000 Gs. al generar Abril.
+  const facMarzoConMoraCobrada: Factura = {
+    ...facMarzoParcialPendiente,
+    id: 'fac-595-202703-dupl',
+    total: 117677,
+    saldo_pendiente: 77677,
+    saldo: 77677,
+    detalles: [
+      ...facMarzoParcialPendiente.detalles!,
+      {
+        id: 'd595-mora-cobro',
+        factura_id: 'fac-595-202703-dupl',
+        concepto: 'mora',
+        descripcion: 'Recargo por mora (vencimiento 2027-03)',
+        monto: 3000,
+      },
+    ],
+  };
+  const resSinDuplicar = calcularFacturaIndividual({
+    medidor: med595,
+    clienteId: 'cli-test-01',
+    periodo: '2027-04',
+    lecturaMes: lecAbril,
+    lecturasAnteriores: [],
+    facturasImpagasAnteriores: [facMarzoConMoraCobrada],
+    cargosPendientes: [],
+    planesFinanciamiento: [],
+    correlativoPorMedidor: 6,
+  });
+  assert.equal(resSinDuplicar.detalles.find((d) => d.concepto === 'deuda_anterior')?.monto, 74677);
+  assert.equal(resSinDuplicar.detalles.find((d) => d.concepto === 'mora')?.monto, 3000);
+});
+
+test('58. persistirFacturaGeneradaSupabase y generarFacturaIndividualAsync NO envían numero_factura en INSERT y recuperan el número asignado por PostgreSQL vía .select().single()', async () => {
+  db.clearData();
+  const cli = db.agregarCliente({
+    nombre_completo: 'Cliente Secuencia Postgres',
+    documento: '8889990',
+    direccion: 'San Gabriel 88',
+    telefono: '0981888999',
+    email: 'seqpg@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 88,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Lote 88',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+  db.getFullData().lecturas.push({
+    id: 'lec-88-202703',
+    medidor_id: med.id,
+    periodo: '2027-03',
+    fecha_lectura: '2027-03-28',
+    lectura_anterior: 10,
+    lectura_actual: 20,
+    consumo_m3: 10,
+    foto_medidor_url: 'https://example.com/88.jpg',
+    estado: 'confirmada',
+    registrado_por: 'lector-1',
+    fecha_registro: '2027-03-28',
+  });
+
+  const insertPayloadsRecibidos: Record<string, any>[] = [];
+  let llamoSelect = false;
+  let llamoSingle = false;
+
+  const mockSupabaseTrigger: any = {
+    from(table: string) {
+      if (table === 'facturas') {
+        return {
+          insert(payload: Record<string, any>) {
+            insertPayloadsRecibidos.push({ ...payload });
+            const dbRow = {
+              ...payload,
+              numero_factura: '001-002-0000999',
+            };
+            return {
+              select() {
+                llamoSelect = true;
+                return {
+                  async single() {
+                    llamoSingle = true;
+                    return { data: dbRow, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      if (table === 'detalle_factura') {
+        return { insert: async () => ({ error: null }) };
+      }
+      if (table === 'cargos_pendientes') {
+        return { update: () => ({ in: async () => ({ error: null }) }) };
+      }
+      if (table === 'medidores') {
+        return { update: () => ({ eq: async () => ({ error: null }) }) };
+      }
+      return { select: () => ({ in: async () => ({ data: [], error: null }) }) };
+    },
+  };
+
+  const res = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 88,
+    periodoConsumo: '2027-03',
+    periodoFacturado: '2027-04',
+    clientOverride: mockSupabaseTrigger,
+  });
+
+  assert.equal(insertPayloadsRecibidos.length, 1);
+  assert.equal(
+    'numero_factura' in insertPayloadsRecibidos[0],
+    false,
+    'El payload de INSERT a facturas NO debe incluir numero_factura para que lo asigne trg_asignar_numero_factura_set'
+  );
+  assert.equal(llamoSelect, true, 'Debe llamar a .select() tras .insert()');
+  assert.equal(llamoSingle, true, 'Debe llamar a .single() para recuperar el numero_factura asignado por PostgreSQL');
+  assert.equal(res.factura.numero_factura, '001-002-0000999');
+  assert.equal(db.getFacturaPorId(res.factura.id)?.factura.numero_factura, '001-002-0000999');
+});
+
+test('59. persistirFacturaGeneradaSupabase refresca JWT expirado antes de insertar y hace fallback a INSERT sin .select() si facturas_select bloquea RETURNING al lector', async () => {
+  db.clearData();
+  const cli = db.agregarCliente({
+    nombre_completo: 'Cliente Lector Móvil RLS',
+    documento: '7771112',
+    direccion: 'San Gabriel 77',
+    telefono: '0981777111',
+    email: 'lector-rls@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 77,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Lote 77',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo',
+  });
+  db.getFullData().lecturas.push({
+    id: 'lec-77-202703',
+    medidor_id: med.id,
+    periodo: '2027-03',
+    fecha_lectura: '2027-03-28',
+    lectura_anterior: 10,
+    lectura_actual: 18,
+    consumo_m3: 8,
+    foto_medidor_url: 'https://example.com/77.jpg',
+    estado: 'confirmada',
+    registrado_por: 'lector-1',
+    fecha_registro: '2027-03-28',
+  });
+
+  let tokenActual = 'expired-jwt';
+  let refreshCount = 0;
+  let insertConSelectIntentos = 0;
+  let insertSinSelectIntentos = 0;
+  let medidoresUpdateCalls = 0;
+
+  // Simula BD donde:
+  // - getSession devuelve token expirado -> debe llamar refreshSession antes del primer INSERT
+  // - facturas_select aún bloquea RETURNING (.select().single()) al rol lectura con 42501
+  // - facturas_insert_roles permite INSERT sin .select() cuando el JWT ya fue refrescado
+  const mockLectorSupabase: any = {
+    auth: {
+      async getSession() {
+        return {
+          data: {
+            session: {
+              access_token: tokenActual,
+              expires_at: Math.floor(Date.now() / 1000) - 120,
+              user: { id: 'lector-uuid-1' },
+            },
+          },
+          error: null,
+        };
+      },
+      async refreshSession() {
+        refreshCount += 1;
+        tokenActual = 'fresh-jwt';
+        return {
+          data: {
+            session: {
+              access_token: tokenActual,
+              expires_at: Math.floor(Date.now() / 1000) + 3600,
+              user: { id: 'lector-uuid-1' },
+            },
+          },
+          error: null,
+        };
+      },
+    },
+    from(table: string) {
+      if (table === 'facturas') {
+        return {
+          insert() {
+            let usoSelect = false;
+            const exec = async () => {
+              if (tokenActual !== 'fresh-jwt') {
+                return {
+                  data: null,
+                  error: {
+                    code: '42501',
+                    message: 'new row violates row-level security policy for table "facturas"',
+                  },
+                };
+              }
+              if (usoSelect) {
+                insertConSelectIntentos += 1;
+                return {
+                  data: null,
+                  error: {
+                    code: '42501',
+                    message: 'new row violates row-level security policy for table "facturas"',
+                  },
+                };
+              }
+              insertSinSelectIntentos += 1;
+              return { data: null, error: null };
+            };
+            const chain: any = {
+              select() {
+                usoSelect = true;
+                return {
+                  single: () => exec(),
+                  then: (res: any, rej: any) => exec().then(res, rej),
+                };
+              },
+              then(res: any, rej: any) {
+                return exec().then(res, rej);
+              },
+            };
+            return chain;
+          },
+        };
+      }
+      if (table === 'detalle_factura') {
+        return { insert: async () => ({ error: null }) };
+      }
+      if (table === 'cargos_pendientes') {
+        return { update: () => ({ in: async () => ({ error: null }) }) };
+      }
+      if (table === 'medidores') {
+        return {
+          update() {
+            medidoresUpdateCalls += 1;
+            return { eq: async () => ({ error: null }) };
+          },
+        };
+      }
+      return { select: () => ({ in: async () => ({ data: [], error: null }) }) };
+    },
+  };
+
+  const gen = await db.generarFacturaIndividualAsync({
+    numeroMedidor: 77,
+    periodoConsumo: '2027-03',
+    periodoFacturado: '2027-04',
+    clientOverride: mockLectorSupabase,
+  });
+
+  assert.ok(refreshCount >= 1, 'Debe refrescar el JWT expirado antes de insertar');
+  assert.ok(insertConSelectIntentos >= 1, 'Primero intenta INSERT con .select() para obtener numero_factura');
+  assert.equal(insertSinSelectIntentos, 1, 'Si facturas_select bloquea RETURNING, reintenta INSERT sin .select() y persiste');
+  assert.equal(medidoresUpdateCalls, 0, 'No debe intentar actualizar medidores si el estado no cambió');
+  assert.ok(gen.factura.id);
+
+  // Si además el INSERT directo sin .select() falla por RLS real (usuario sin rol permitido), debe rechazar con error RLS
+  const mockInsertProhibido: any = {
+    auth: mockLectorSupabase.auth,
+    from(table: string) {
+      if (table === 'facturas') {
+        return {
+          insert() {
+            const failRls = async () => ({
+              data: null,
+              error: {
+                code: '42501',
+                message: 'new row violates row-level security policy for table "facturas"',
+              },
+            });
+            return {
+              select: () => ({ single: failRls, then: (r: any, j: any) => failRls().then(r, j) }),
+              then: (r: any, j: any) => failRls().then(r, j),
+            };
+          },
+        };
+      }
+      return mockLectorSupabase.from(table);
+    },
+  };
+
+  db.getFullData().lecturas.push({
+    id: 'lec-77-202704',
+    medidor_id: med.id,
+    periodo: '2027-04',
+    fecha_lectura: '2027-04-28',
+    lectura_anterior: 18,
+    lectura_actual: 25,
+    consumo_m3: 7,
+    foto_medidor_url: 'https://example.com/77b.jpg',
+    estado: 'confirmada',
+    registrado_por: 'lector-1',
+    fecha_registro: '2027-04-28',
+  });
+
+  await assert.rejects(
+    async () => {
+      await db.generarFacturaIndividualAsync({
+        numeroMedidor: 77,
+        periodoConsumo: '2027-04',
+        periodoFacturado: '2027-05',
+        clientOverride: mockInsertProhibido,
+      });
+    },
+    /row-level security policy for table "facturas"/
+  );
+});
+
+test('60. generarBoletaTermica80mm muestra recuadro de CONSUMO ELEVADO cuando alerta_consumo_elevado es true (con texto personalizado o por defecto)', () => {
+  const cli: Cliente = {
+    id: 'cli-103-alerta',
+    nombre_completo: 'Usuario Medidor 103',
+    documento: '1031031',
+    direccion: 'San Gabriel Lote 103',
+    telefono: '0981103103',
+    email: 'm103@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-103-alerta',
+    cliente_id: cli.id,
+    numero_medidor: 103,
+  };
+  const facSinAlerta: Factura = {
+    id: 'fac-103-normal',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2027-03',
+    periodo_facturado: '2027-04',
+    fecha_emision: '2027-04-01',
+    fecha_vencimiento: '2027-04-30',
+    estado: 'pendiente',
+    total: 122400,
+    saldo_pendiente: 122400,
+    saldo: 122400,
+    monto_pagado: 0,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    texto_alerta_consumo: null,
+    numero_boleta_medidor: 4,
+    lectura_anterior: 100,
+    lectura_actual: 130,
+    consumo_m3: 30,
+  };
+
+  const docSinAlerta = generarBoletaTermica80mm({ factura: facSinAlerta, cliente: cli, medidor: med });
+  const rawSinAlerta = Buffer.from(docSinAlerta.output('arraybuffer')).toString('latin1');
+  assert.ok(!rawSinAlerta.includes('CONSUMO ELEVADO'), 'No debe mostrar CONSUMO ELEVADO si alerta_consumo_elevado es false');
+
+  const facConAlerta = {
+    ...facSinAlerta,
+    id: 'fac-103-elevado',
+    alerta_consumo_elevado: true,
+    texto_alerta_consumo:
+      'CONSUMO ELEVADO — Su consumo de este mes es superior al habitual. Puede deberse a una pérdida en su propiedad. Por favor verifique.',
+  };
+  const docConAlerta = generarBoletaTermica80mm({ factura: facConAlerta, cliente: cli, medidor: med });
+  const rawConAlerta = Buffer.from(docConAlerta.output('arraybuffer')).toString('latin1');
+  assert.equal(Math.round(docConAlerta.internal.pageSize.getWidth()), 80);
+  assert.equal(docConAlerta.getNumberOfPages(), 1);
+  assert.ok(
+    docConAlerta.internal.pageSize.getHeight() > docSinAlerta.internal.pageSize.getHeight(),
+    'El alto dinámico del ticket de 80mm debe crecer para alojar el recuadro de alerta'
+  );
+  assert.ok(rawConAlerta.includes('CONSUMO ELEVADO'));
+  assert.ok(rawConAlerta.includes('SUPERIOR AL HABITUAL'));
+
+  // Si texto_alerta_consumo viene vacío/null, debe usar el texto por defecto
+  const docConDefault = generarBoletaTermica80mm({
+    factura: { ...facConAlerta, texto_alerta_consumo: '' },
+    cliente: cli,
+    medidor: med,
+  });
+  const rawDefault = Buffer.from(docConDefault.output('arraybuffer')).toString('latin1');
+  assert.ok(rawDefault.includes('CONSUMO ELEVADO'));
+  assert.ok(rawDefault.includes('POR FAVOR VERIFIQUE'));
+});
+
+test('61. Recibo A5 de Pago Parcial mantiene tipografía y espaciado legible igual que Pago Total sin desbordar, y Ticket 80mm soporta boletas anuladas/refinanciadas', () => {
+  const cli: Cliente = {
+    id: 'cli-parcial-legible',
+    nombre_completo: 'Carlos Alberto Gómez',
+    documento: '2.345.678',
+    direccion: 'Barrio San Gabriel 210',
+    telefono: '0981234567',
+    email: 'carlos61@example.com',
+    fecha_alta: '2026-01-01',
+  };
+  const med: Medidor = {
+    ...medidorBase,
+    id: 'med-parcial-legible',
+    cliente_id: cli.id,
+    numero_medidor: 210,
+  };
+  const fac: Factura = {
+    id: 'fac-parcial-legible',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2027-02',
+    periodo_facturado: '2027-03',
+    fecha_emision: '2027-03-01',
+    fecha_vencimiento: '2027-03-31',
+    estado: 'pendiente',
+    total: 55080,
+    saldo_pendiente: 25080,
+    saldo: 25080,
+    monto_pagado: 30000,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 8,
+    consumo_m3: 12,
+    detalles: [
+      { id: 'd1', factura_id: 'fac-parcial-legible', concepto: 'consumo_agua', descripcion: 'Consumo de agua potable (12 m³)', monto: 54000 },
+      { id: 'd2', factura_id: 'fac-parcial-legible', concepto: 'erssan', descripcion: 'Aporte Ley ERSSAN (2%)', monto: 1080 },
+    ],
+  };
+
+  const docParcial = generarComprobantePagoPDF({
+    factura: fac,
+    cliente: cli,
+    medidor: med,
+    tipoComprobante: 'recibo_sin_valor_fiscal',
+    numeroRecibo: '001-002-0099',
+    montoAbonado: 30000,
+    metodoPago: 'efectivo',
+    cobradorNombre: 'Caja Central',
+    saldoRestante: 25080,
+  });
+
+  assert.equal(docParcial.getNumberOfPages(), 1, 'Recibo parcial A5 debe caber en 1 sola página');
+  const rawParcial = docParcial.output();
+  // En factura estándar (3 conceptos), NO debe activar modo compacto: conserva fuentes completas (13pt título, 10pt cuerpo, 15pt total, 8.8pt pie)
+  assert.ok(rawParcial.includes('13 Tf'), 'Título en recibo parcial estándar debe mantener 13pt');
+  assert.ok(rawParcial.includes('10 Tf'), 'Cuerpo en recibo parcial estándar debe mantener 10pt');
+  assert.ok(rawParcial.includes('15 Tf'), 'Total abonado en recibo parcial debe mantener 15pt');
+  assert.ok(rawParcial.includes('8.8 Tf'), 'Pie en recibo parcial estándar debe mantener 8.8pt');
+  assert.ok(rawParcial.includes('PAGO PARCIAL'));
+  assert.ok(rawParcial.includes('Saldo pendiente:'));
+  assert.ok(rawParcial.includes('25.080 Gs.'));
+
+  const tdMatches = [...rawParcial.matchAll(/(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Td/g)];
+  const minPdfY = Math.min(...tdMatches.map((m) => Number(m[2])));
+  const maxYmm = 210 - (minPdfY * 25.4) / 72;
+  assert.ok(maxYmm <= 200, `Recibo parcial no debe exceder y=200mm (actual: ${maxYmm.toFixed(2)}mm)`);
+
+  // Verificar Ticket 80mm en boleta anulada y refinanciada
+  const docAnulada80 = generarBoletaTermica80mm({
+    factura: { ...fac, estado: 'anulada', saldo_pendiente: 0, motivo_anulacion: 'Lectura corregida' },
+    cliente: cli,
+    medidor: med,
+  });
+  assert.equal(Math.round(docAnulada80.internal.pageSize.getWidth()), 80);
+  assert.equal(docAnulada80.getNumberOfPages(), 1);
+
+  const docRefinanciada80 = generarBoletaTermica80mm({
+    factura: { ...fac, estado: 'refinanciada', saldo_pendiente: 0 },
+    cliente: cli,
+    medidor: med,
+  });
+  assert.equal(Math.round(docRefinanciada80.internal.pageSize.getWidth()), 80);
+  assert.equal(docRefinanciada80.getNumberOfPages(), 1);
+});
 
 

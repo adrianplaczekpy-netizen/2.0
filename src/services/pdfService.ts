@@ -1110,6 +1110,8 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
   const pageWidth = 148;
   const pageHeight = 210;
   const margin = 12;
+  const bottomMargin = 10;
+  const maxY = pageHeight - bottomMargin; // 200 mm máximo (margen inferior 10 mm)
   const contentWidth = pageWidth - margin * 2; // 124mm
   const xRight = pageWidth - margin;
 
@@ -1166,6 +1168,8 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
           ? factura.saldo_pendiente
           : Math.max(0, totalFacturaRef - montoAbonado);
 
+  const esPagoParcial = !esConceptoPersonalizado && saldoActual > 0;
+
   const metodoRaw = (params.metodoPago || pago?.metodo_pago || 'efectivo').toLowerCase();
   const metodoLabels: Record<string, string> = {
     efectivo: 'Efectivo',
@@ -1192,202 +1196,23 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
     esConceptoPersonalizado,
   });
   const periodoConsumoTexto = factura?.periodo_consumo || factura?.periodo_facturado;
-
-  let y = 10;
-
-  // 1) Logo centrado más grande en la parte superior
-  const logoW = 54;
-  const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
-  const logoX = Number(((pageWidth - logoW) / 2).toFixed(2));
-  doc.addImage(LOGO_PNG_DATA_URL, 'PNG', logoX, y, logoW, logoH);
-
-  // 2) Sello compacto verde "PAGADO" (sin fecha debajo) en esquina superior izquierda
-  const esPagoParcial = !esConceptoPersonalizado && saldoActual > 0;
-  const badgeW = esPagoParcial ? 29 : 25;
-  const badgeH = 8.5;
-  const badgeX = margin;
-  const badgeY = y + Number(((logoH - badgeH) / 2).toFixed(2));
-
-  if (esPagoParcial) {
-    doc.setFillColor(254, 243, 199); // Ámbar suave
-    doc.setDrawColor(217, 119, 6);
-  } else {
-    doc.setFillColor(240, 253, 244); // Verde suave
-    doc.setDrawColor(22, 163, 74);
-  }
-  doc.setLineWidth(0.5);
-  doc.roundedRect(badgeX, badgeY, badgeW, badgeH, 2, 2, 'FD');
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9.5);
-  doc.setTextColor(esPagoParcial ? 180 : 21, esPagoParcial ? 83 : 128, esPagoParcial ? 9 : 61);
-  doc.text(esPagoParcial ? 'PAGO PARCIAL' : 'PAGADO', badgeX + badgeW / 2, badgeY + badgeH / 2 + 1.2, {
-    align: 'center',
-  });
-
-  // Datos legales alineados a la derecha SOLO en Factura Legal; WhatsApp + teléfono en AMBOS
-  if (esFacturaLegal) {
-    doc.setTextColor(15, 23, 42);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.2);
-    doc.text(`RUC: ${EMPRESA_LEGAL.ruc}`, xRight, y + 2.6, { align: 'right' });
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.8);
-    doc.setTextColor(51, 65, 85);
-    doc.text(`TIMBRADO N°: ${datosTimbrado.timbrado}`, xRight, y + 6.2, { align: 'right' });
-    doc.text(`Inicio Vigencia: ${datosTimbrado.inicioVigencia}`, xRight, y + 9.8, { align: 'right' });
-    doc.text(`Fin Vigencia: ${datosTimbrado.finVigencia}`, xRight, y + 13.4, { align: 'right' });
-    dibujarWhatsAppYTelefono(doc, xRight, y + 17.8, { align: 'right', fontSize: 7.4 });
-  } else {
-    dibujarWhatsAppYTelefono(doc, xRight, y + 9.4, { align: 'right', fontSize: 8.1 });
-  }
-
-  y += Math.max(logoH, badgeH + 2, 19.5) + 3.5;
-  doc.setDrawColor(148, 163, 184);
-  doc.setLineWidth(0.4);
-  doc.line(margin, y, xRight, y);
-  y += 6;
-
-  // 3) Título destacado
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13);
-  doc.text(
-    esFacturaLegal ? 'COMPROBANTE OFICIAL DE PAGO' : 'COMPROBANTE DE PAGO',
-    pageWidth / 2,
-    y,
-    { align: 'center' }
-  );
-
-  y += 4.5;
-
-  // 4) Recuadro estructurado:
-  //    - Concepto Personalizado (esConceptoPersonalizado): lado derecho TOTALMENTE VACÍO
-  //    - Factura Legal o Recibo de Consumo de Agua (else): Emisión arriba y Vencimiento abajo a la derecha
   const direccionClienteMostrar = (cliente.direccion || medidor.direccion || '--').trim();
-  const fechaEmisionMostrar = factura?.fecha_emision ? factura.fecha_emision : fechaBase;
-  const metaBoxH = 14;
 
-  doc.setFillColor(248, 250, 252);
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineWidth(0.35);
-  doc.roundedRect(margin, y, contentWidth, metaBoxH, 1.5, 1.5, 'FD');
-
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9.5);
-  doc.text(
-    `${esFacturaLegal ? 'Factura N°' : 'Recibo N°'}: ${numeroComprobante}`,
-    margin + 3.5,
-    y + 5.4
-  );
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.8);
-  doc.text(`Fecha y hora: ${fechaHoraTexto}`, margin + 3.5, y + 10.6);
-
-  if (esConceptoPersonalizado) {
-    // Concepto Personalizado: dejar el lado derecho del recuadro superior totalmente vacío
-  } else {
-    doc.setFontSize(8.8);
-    doc.setTextColor(51, 65, 85);
-    doc.text(`Emisión: ${fechaEmisionMostrar}`, xRight - 3.5, y + 5.4, { align: 'right' });
-    if (factura?.fecha_vencimiento) {
-      doc.text(`Vencimiento: ${factura.fecha_vencimiento}`, xRight - 3.5, y + 10.6, { align: 'right' });
-    }
-  }
-
-  y += metaBoxH + 5.5;
-
-  // 5) Datos del Cliente y Medidor (dirección únicamente aquí; lado derecho del medidor libre)
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.setTextColor(15, 23, 42);
-  doc.text('DATOS DEL CLIENTE Y MEDIDOR', margin, y);
-  y += 5.5;
-
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text('Cliente:', margin, y);
-  doc.setFont('helvetica', 'normal');
-  const clienteLines = doc.splitTextToSize(cliente.nombre_completo, contentWidth - 22);
-  doc.text(clienteLines, margin + 22, y);
-  y += Math.max(5.5, clienteLines.length * 4.8 + 0.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('Documento:', margin, y);
-  doc.setFont('helvetica', 'normal');
-  doc.text(cliente.documento || '--', margin + 26, y);
-  y += 5.5;
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('Dirección:', margin, y);
-  doc.setFont('helvetica', 'normal');
-  const direccionLines = doc.splitTextToSize(direccionClienteMostrar, contentWidth - 24);
-  doc.text(direccionLines, margin + 24, y);
-  y += Math.max(5.5, direccionLines.length * 4.8 + 0.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text(`Medidor N°: ${medidor.numero_medidor}`, margin, y);
-  y += 6;
-
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineWidth(0.3);
-  doc.line(margin, y, xRight, y);
-  y += 6;
-
-  // 6) Título de tabla de conceptos:
-  //    - Concepto Personalizado (esConceptoPersonalizado): sin título arriba de la tabla
-  //    - Factura Legal o Recibo de Consumo de Agua (else): únicamente "PERÍODO DE CONSUMO: [mes]" (sin "| EMISIÓN: [fecha]")
-  if (esConceptoPersonalizado) {
-    // Concepto Personalizado: sin título arriba de la tabla, mostrar la tabla directamente
-  } else if (periodoConsumoTexto) {
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9.5);
-    doc.setTextColor(15, 23, 42);
-    doc.text(`PERÍODO DE CONSUMO: ${periodoConsumoTexto}`, margin, y);
-    y += 4;
-  }
-
-  // Cabecera de tabla
-  doc.setFillColor(241, 245, 249);
-  doc.setDrawColor(203, 213, 225);
-  doc.rect(margin, y, contentWidth, 7, 'FD');
-  doc.setFontSize(10);
-  doc.text('CONCEPTO', margin + 3, y + 4.9);
-  doc.text('MONTO', xRight - 3, y + 4.9, { align: 'right' });
-  y += 11;
-
+  // Preparar filas de conceptos antes de renderizar para decidir espaciado y garantizar 1 sola hoja A5
   const conceptoMaxWidth = contentWidth - 34; // Reserva espacio para montos alineados a la derecha
+  const ordenConceptos: Record<string, number> = {
+    consumo_agua: 1,
+    deuda_anterior: 2,
+    mora: 3,
+    otros_trabajos: 4,
+    cuota_conexion: 5,
+    perdida_financiada: 6,
+    reconexion: 7,
+    erssan: 8,
+  };
 
-  if (esConceptoPersonalizado) {
-    // MODO CONCEPTO PERSONALIZADO (1 solo concepto -> sin líneas divisorias):
-    // Limpia paréntesis con regex y muestra en MAYÚSCULAS; NO calcula ERSSAN 2% ni IVA 10%.
-    const conceptoMayuscula = limpiarDescripcionConceptoPDF(conceptoPersonalizadoTexto);
-    const descLines = doc.splitTextToSize(conceptoMayuscula, conceptoMaxWidth);
-    const extraLinesHeight = Math.max(0, descLines.length - 1) * 4.8;
-    const rowAdvance = extraLinesHeight + 7.5;
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9.8);
-    doc.setTextColor(30, 41, 59);
-    doc.text(descLines, margin + 3, y);
-    doc.text(formatGs(montoAbonado), xRight - 3, y, { align: 'right' });
-
-    y += rowAdvance;
-  } else {
-    const ordenConceptos: Record<string, number> = {
-      consumo_agua: 1,
-      deuda_anterior: 2,
-      mora: 3,
-      otros_trabajos: 4,
-      cuota_conexion: 5,
-      perdida_financiada: 6,
-      reconexion: 7,
-      erssan: 8,
-    };
-
+  let conceptosFilas: Array<{ descripcion: string; monto: number; esInformativoIva?: boolean }> = [];
+  if (!esConceptoPersonalizado) {
     const detallesFuente = (
       params.detalles && params.detalles.length > 0
         ? params.detalles
@@ -1406,11 +1231,10 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
       .filter((d) => d.monto > 0)
       .sort((a, b) => (ordenConceptos[a.concepto] || 99) - (ordenConceptos[b.concepto] || 99));
 
-    const conceptosFilas: Array<{ descripcion: string; monto: number; esInformativoIva?: boolean }> =
-      detallesFuente.map((d) => ({
-        descripcion: limpiarDescripcionConceptoPDF(d.descripcion || '', d.concepto),
-        monto: d.monto,
-      }));
+    conceptosFilas = detallesFuente.map((d) => ({
+      descripcion: limpiarDescripcionConceptoPDF(d.descripcion || '', d.concepto),
+      monto: d.monto,
+    }));
 
     // Factura Legal estándar incluye al final el concepto informativo "IVA 10%" = Total / 11
     if (esFacturaLegal) {
@@ -1421,24 +1245,319 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
         esInformativoIva: true,
       });
     }
+  }
 
+  // Medir líneas envueltas en ancho normal para detectar si conviene modo compacto
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  const clienteLinesBase = doc.splitTextToSize(cliente.nombre_completo, contentWidth - 22);
+  const direccionLinesBase = doc.splitTextToSize(direccionClienteMostrar, contentWidth - 24);
+  const cobradorLinesBase = doc.splitTextToSize(cobradorTexto, contentWidth - 38);
+
+  const filasExtraBase = esConceptoPersonalizado
+    ? Math.max(
+        0,
+        doc.splitTextToSize(
+          limpiarDescripcionConceptoPDF(conceptoPersonalizadoTexto),
+          conceptoMaxWidth
+        ).length - 1
+      )
+    : conceptosFilas.reduce((acc, item) => {
+        doc.setFontSize(item.esInformativoIva ? 9.0 : 9.8);
+        return acc + Math.max(0, doc.splitTextToSize(item.descripcion, conceptoMaxWidth).length - 1);
+      }, 0);
+
+  const alturaEstimadaNormal =
+    90.6 +
+    (!esConceptoPersonalizado && periodoConsumoTexto ? 3.8 : 0) +
+    10.5 +
+    (esConceptoPersonalizado ? 7.5 : conceptosFilas.length * 6.8) +
+    filasExtraBase * 4.8 +
+    Math.max(0, clienteLinesBase.length - 1) * 4.8 +
+    Math.max(0, direccionLinesBase.length - 1) * 4.8 +
+    (esPagoParcial ? 14.5 : 0) +
+    3.0 +
+    13.5 +
+    5.0 +
+    5.4 +
+    Math.max(6.4, cobradorLinesBase.length * 4.6 + 2.4) +
+    5.0 +
+    4.8 +
+    4.3 +
+    1.2;
+
+  // Activar modo compacto SOLO cuando el diseño normal superaría y = 199mm (deja el pago parcial legible igual que pago total)
+  const esCompacto = alturaEstimadaNormal > maxY - 1;
+
+  let y = esCompacto ? 7.5 : 9.5;
+
+  // 1) Logo centrado en la parte superior
+  const logoW = esCompacto ? 48 : 54;
+  const logoH = Number((logoW / LOGO_ASPECT_RATIO).toFixed(2));
+  const logoX = Number(((pageWidth - logoW) / 2).toFixed(2));
+  doc.addImage(LOGO_PNG_DATA_URL, 'PNG', logoX, y, logoW, logoH);
+
+  // 2) Sello compacto verde "PAGADO" o ámbar "PAGO PARCIAL" en esquina superior izquierda
+  const badgeW = esPagoParcial ? (esCompacto ? 28 : 29) : 25;
+  const badgeH = esCompacto ? 8.0 : 8.5;
+  const badgeX = margin;
+  const badgeY = y + Number(((logoH - badgeH) / 2).toFixed(2));
+
+  if (esPagoParcial) {
+    doc.setFillColor(254, 243, 199); // Ámbar suave
+    doc.setDrawColor(217, 119, 6);
+  } else {
+    doc.setFillColor(240, 253, 244); // Verde suave
+    doc.setDrawColor(22, 163, 74);
+  }
+  doc.setLineWidth(0.5);
+  doc.roundedRect(badgeX, badgeY, badgeW, badgeH, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(esCompacto ? 9.2 : 9.5);
+  doc.setTextColor(esPagoParcial ? 180 : 21, esPagoParcial ? 83 : 128, esPagoParcial ? 9 : 61);
+  doc.text(esPagoParcial ? 'PAGO PARCIAL' : 'PAGADO', badgeX + badgeW / 2, badgeY + badgeH / 2 + 1.1, {
+    align: 'center',
+  });
+
+  // Datos legales alineados a la derecha SOLO en Factura Legal; WhatsApp + teléfono en AMBOS
+  if (esFacturaLegal) {
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(esCompacto ? 7.0 : 7.2);
+    doc.text(`RUC: ${EMPRESA_LEGAL.ruc}`, xRight, y + (esCompacto ? 2.2 : 2.6), { align: 'right' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(esCompacto ? 6.5 : 6.8);
+    doc.setTextColor(51, 65, 85);
+    const stepLegal = esCompacto ? 3.2 : 3.6;
+    doc.text(`TIMBRADO N°: ${datosTimbrado.timbrado}`, xRight, y + (esCompacto ? 5.4 : 6.2), {
+      align: 'right',
+    });
+    doc.text(`Inicio Vigencia: ${datosTimbrado.inicioVigencia}`, xRight, y + (esCompacto ? 5.4 : 6.2) + stepLegal, {
+      align: 'right',
+    });
+    doc.text(`Fin Vigencia: ${datosTimbrado.finVigencia}`, xRight, y + (esCompacto ? 5.4 : 6.2) + stepLegal * 2, {
+      align: 'right',
+    });
+    dibujarWhatsAppYTelefono(doc, xRight, y + (esCompacto ? 15.8 : 17.8), {
+      align: 'right',
+      fontSize: esCompacto ? 7.1 : 7.4,
+    });
+  } else {
+    dibujarWhatsAppYTelefono(doc, xRight, y + (esCompacto ? 8.2 : 9.4), {
+      align: 'right',
+      fontSize: esCompacto ? 7.7 : 8.1,
+    });
+  }
+
+  y += Math.max(logoH, badgeH + 1.5, esCompacto ? 17.5 : 19.5) + (esCompacto ? 2.2 : 3.0);
+  doc.setDrawColor(148, 163, 184);
+  doc.setLineWidth(0.4);
+  doc.line(margin, y, xRight, y);
+  y += esCompacto ? 4.5 : 5.5;
+
+  // 3) Título destacado
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(esCompacto ? 12.5 : 13);
+  doc.text(
+    esFacturaLegal ? 'COMPROBANTE OFICIAL DE PAGO' : 'COMPROBANTE DE PAGO',
+    pageWidth / 2,
+    y,
+    { align: 'center' }
+  );
+
+  y += esCompacto ? 3.5 : 4.2;
+
+  // 4) Recuadro estructurado:
+  //    - Concepto Personalizado (esConceptoPersonalizado): lado derecho TOTALMENTE VACÍO
+  //    - Factura Legal o Recibo de Consumo de Agua (else): Emisión arriba y Vencimiento abajo a la derecha
+  const fechaEmisionMostrar = factura?.fecha_emision ? factura.fecha_emision : fechaBase;
+  const metaBoxH = esCompacto ? 12.0 : 13.5;
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(margin, y, contentWidth, metaBoxH, 1.5, 1.5, 'FD');
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(esCompacto ? 9.3 : 9.5);
+  doc.text(
+    `${esFacturaLegal ? 'Factura N°' : 'Recibo N°'}: ${numeroComprobante}`,
+    margin + 3.5,
+    y + (esCompacto ? 4.6 : 5.2)
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(esCompacto ? 8.6 : 8.8);
+  doc.text(`Fecha y hora: ${fechaHoraTexto}`, margin + 3.5, y + (esCompacto ? 9.4 : 10.2));
+
+  if (!esConceptoPersonalizado) {
+    doc.setFontSize(esCompacto ? 8.6 : 8.8);
+    doc.setTextColor(51, 65, 85);
+    doc.text(`Emisión: ${fechaEmisionMostrar}`, xRight - 3.5, y + (esCompacto ? 4.6 : 5.2), {
+      align: 'right',
+    });
+    if (factura?.fecha_vencimiento) {
+      doc.text(
+        `Vencimiento: ${factura.fecha_vencimiento}`,
+        xRight - 3.5,
+        y + (esCompacto ? 9.4 : 10.2),
+        { align: 'right' }
+      );
+    }
+  }
+
+  y += metaBoxH + (esCompacto ? 4.0 : 5.0);
+
+  // 5) Datos del Cliente y Medidor (dirección únicamente aquí; lado derecho del medidor libre)
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(esCompacto ? 10.0 : 10.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('DATOS DEL CLIENTE Y MEDIDOR', margin, y);
+  y += esCompacto ? 4.5 : 5.0;
+
+  const clientFontSize = esCompacto ? 9.8 : 10;
+  const clientLineH = esCompacto ? 4.2 : 4.6;
+  const clientRowMin = esCompacto ? 4.6 : 5.0;
+
+  doc.setFontSize(clientFontSize);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Cliente:', margin, y);
+  doc.setFont('helvetica', 'normal');
+  const clienteLines = doc.splitTextToSize(cliente.nombre_completo, contentWidth - 22);
+  doc.text(clienteLines, margin + 22, y);
+  y += Math.max(clientRowMin, clienteLines.length * clientLineH + 0.6);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Documento:', margin, y);
+  doc.setFont('helvetica', 'normal');
+  doc.text(cliente.documento || '--', margin + 26, y);
+  y += clientRowMin;
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Dirección:', margin, y);
+  doc.setFont('helvetica', 'normal');
+  const direccionLines = doc.splitTextToSize(direccionClienteMostrar, contentWidth - 24);
+  doc.text(direccionLines, margin + 24, y);
+  y += Math.max(clientRowMin, direccionLines.length * clientLineH + 0.6);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Medidor N°: ${medidor.numero_medidor}`, margin, y);
+  y += esCompacto ? 4.8 : 5.2;
+
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.3);
+  doc.line(margin, y, xRight, y);
+  y += esCompacto ? 4.5 : 5.2;
+
+  // 6) Título de tabla de conceptos:
+  //    - Concepto Personalizado (esConceptoPersonalizado): sin título arriba de la tabla
+  //    - Factura Legal o Recibo de Consumo de Agua (else): únicamente "PERÍODO DE CONSUMO: [mes]"
+  if (!esConceptoPersonalizado && periodoConsumoTexto) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(esCompacto ? 9.3 : 9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`PERÍODO DE CONSUMO: ${periodoConsumoTexto}`, margin, y);
+    y += esCompacto ? 3.2 : 3.8;
+  }
+
+  // Cabecera de tabla
+  const tableHeaderH = esCompacto ? 6.2 : 6.6;
+  doc.setFillColor(241, 245, 249);
+  doc.setDrawColor(203, 213, 225);
+  doc.rect(margin, y, contentWidth, tableHeaderH, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(esCompacto ? 9.8 : 10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('CONCEPTO', margin + 3, y + (esCompacto ? 4.4 : 4.7));
+  doc.text('MONTO', xRight - 3, y + (esCompacto ? 4.4 : 4.7), { align: 'right' });
+  y += esCompacto ? 9.2 : 10.5;
+
+  // Calcular altura exacta del bloque inferior (cobro parcial + TOTAL ABONADO + método + cobrador + pie)
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(esCompacto ? 9.8 : 10);
+  const cobradorLines = doc.splitTextToSize(cobradorTexto, contentWidth - 38);
+
+  const partialSummaryH = esPagoParcial ? (esCompacto ? 12.8 : 14.5) : 0;
+  const gapBeforeTotalBox = esCompacto ? 2.4 : 3.0;
+  const totalBoxH = esCompacto ? 12.6 : 13.5;
+  const gapAfterTotalBox = esCompacto ? 4.4 : 5.0; // Separación hasta Método de pago
+  const metodoGap = esCompacto ? 5.0 : 5.4;
+  const cobradorGap = Math.max(
+    esCompacto ? 5.8 : 6.4,
+    cobradorLines.length * (esCompacto ? 4.2 : 4.6) + (esCompacto ? 2.0 : 2.4)
+  );
+  const footerDividerGap = esCompacto ? 4.4 : 5.0;
+  const footerThanksGap = esCompacto ? 4.5 : 4.8;
+  const footerCompanyGap = esCompacto ? 4.1 : 4.3;
+  const footerBottomAllowance = 1.2; // Descendentes última línea antes de maxY = 200mm
+
+  const alturaBloqueInferior =
+    partialSummaryH +
+    gapBeforeTotalBox +
+    totalBoxH +
+    gapAfterTotalBox +
+    metodoGap +
+    cobradorGap +
+    footerDividerGap +
+    footerThanksGap +
+    footerCompanyGap +
+    footerBottomAllowance;
+
+  if (esConceptoPersonalizado) {
+    // MODO CONCEPTO PERSONALIZADO (1 solo concepto -> sin líneas divisorias):
+    // Limpia paréntesis con regex y muestra en MAYÚSCULAS; NO calcula ERSSAN 2% ni IVA 10%.
+    const conceptoMayuscula = limpiarDescripcionConceptoPDF(conceptoPersonalizadoTexto);
+    const descLines = doc.splitTextToSize(conceptoMayuscula, conceptoMaxWidth);
+    const extraLinesHeight = Math.max(0, descLines.length - 1) * (esCompacto ? 4.2 : 4.8);
+    const rowAdvance = extraLinesHeight + (esCompacto ? 6.4 : 7.5);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(esCompacto ? 9.6 : 9.8);
+    doc.setTextColor(30, 41, 59);
+    doc.text(descLines, margin + 3, y);
+    doc.text(formatGs(montoAbonado), xRight - 3, y, { align: 'right' });
+
+    y += rowAdvance;
+  } else {
     // Solo dibujar líneas divisorias cuando existan 3 o más conceptos
     const debeDibujarLineas = conceptosFilas.length >= 3;
 
+    // Ajustar dinámicamente el paso vertical de filas si hay muchos conceptos para nunca exceder 1 hoja A5
+    const espacioDisponibleFilas = Math.max(24, maxY - y - alturaBloqueInferior);
+    let baseRowAdvance = esCompacto ? 5.8 : 6.8;
+    let extraLineStep = esCompacto ? 4.2 : 4.8;
+    let conceptFontScale = 1;
+
+    const medirAlturaFilas = (rowStep: number, wrapStep: number) =>
+      conceptosFilas.reduce((acc, item) => {
+        doc.setFontSize((item.esInformativoIva ? 9.0 : 9.8) * (esCompacto ? 0.96 : 1));
+        const lines = doc.splitTextToSize(item.descripcion, conceptoMaxWidth);
+        return acc + Math.max(0, lines.length - 1) * wrapStep + rowStep;
+      }, 0);
+
+    const alturaFilasInicial = medirAlturaFilas(baseRowAdvance, extraLineStep);
+    if (alturaFilasInicial > espacioDisponibleFilas) {
+      const factor = Math.max(0.66, espacioDisponibleFilas / alturaFilasInicial);
+      baseRowAdvance = Number(Math.max(3.8, baseRowAdvance * factor).toFixed(2));
+      extraLineStep = Number(Math.max(3.1, extraLineStep * factor).toFixed(2));
+      conceptFontScale = Math.max(0.90, Math.min(1, factor + 0.12));
+    }
+
     for (let idx = 0; idx < conceptosFilas.length; idx++) {
       const item = conceptosFilas[idx];
-      const descLines = doc.splitTextToSize(item.descripcion, conceptoMaxWidth);
-      const extraLinesHeight = Math.max(0, descLines.length - 1) * 4.8;
-      const borderY = y + extraLinesHeight + 2.0;
-      const rowAdvance = extraLinesHeight + 6.8;
-
-      if (y + rowAdvance > pageHeight - 52) {
-        doc.addPage('a5', 'portrait');
-        y = margin + 4;
-      }
-
+      const baseFs = (item.esInformativoIva ? 9.0 : 9.8) * (esCompacto ? 0.96 : 1) * conceptFontScale;
       doc.setFont('helvetica', 'normal');
-      doc.setFontSize(item.esInformativoIva ? 9.0 : 9.8);
+      doc.setFontSize(Number(baseFs.toFixed(2)));
+
+      const descLines = doc.splitTextToSize(item.descripcion, conceptoMaxWidth);
+      const extraLinesHeight = Math.max(0, descLines.length - 1) * extraLineStep;
+      const borderY = y + extraLinesHeight + (esCompacto ? 1.6 : 2.0);
+      const rowAdvance = extraLinesHeight + baseRowAdvance;
+
       if (item.esInformativoIva) {
         doc.setTextColor(71, 85, 105);
       } else {
@@ -1460,77 +1579,72 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
     }
 
     if (esPagoParcial) {
-      y += 1.5;
+      y += esCompacto ? 1.6 : 2.0;
       doc.setDrawColor(226, 232, 240);
       doc.line(margin, y, xRight, y);
-      y += 5;
-      doc.setFontSize(10);
+      y += esCompacto ? 4.3 : 4.8;
+      doc.setFontSize(esCompacto ? 9.8 : 10);
       doc.setFont('helvetica', 'normal');
       doc.setTextColor(71, 85, 105);
       doc.text('Total factura:', margin + 3, y);
       doc.text(formatGs(totalFacturaRef), xRight - 3, y, { align: 'right' });
-      y += 5.5;
+      y += esCompacto ? 4.7 : 5.2;
       doc.setFont('helvetica', 'bold');
       doc.setTextColor(180, 83, 9);
       doc.text('Saldo pendiente:', margin + 3, y);
       doc.text(formatGs(saldoActual), xRight - 3, y, { align: 'right' });
-      y += 3;
+      y += esCompacto ? 2.2 : 2.5;
     }
   }
 
-  y += 3;
-  if (y + 42 > pageHeight - margin) {
-    doc.addPage('a5', 'portrait');
-    y = margin + 4;
-  }
+  y += gapBeforeTotalBox;
 
-  // Bloque destacado: TOTAL ABONADO (15pt)
+  // Bloque destacado: TOTAL ABONADO (monto en 15pt, legible tanto en pago total como parcial)
   doc.setFillColor(236, 253, 245);
   doc.setDrawColor(22, 163, 74);
   doc.setLineWidth(0.5);
-  doc.roundedRect(margin, y, contentWidth, 14, 1.5, 1.5, 'FD');
+  doc.roundedRect(margin, y, contentWidth, totalBoxH, 1.5, 1.5, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11.5);
+  doc.setFontSize(esCompacto ? 11.0 : 11.5);
   doc.setTextColor(20, 83, 45);
-  doc.text('TOTAL ABONADO:', margin + 4, y + 9);
+  doc.text('TOTAL ABONADO:', margin + 4, y + (esCompacto ? 8.1 : 8.8));
 
   doc.setFontSize(15);
   doc.setTextColor(21, 128, 61);
-  doc.text(formatGs(montoAbonado), xRight - 4, y + 9.2, { align: 'right' });
+  doc.text(formatGs(montoAbonado), xRight - 4, y + (esCompacto ? 8.4 : 9.0), { align: 'right' });
 
-  y += 20; // 14mm bloque + 6mm separación
+  y += totalBoxH + gapAfterTotalBox;
 
   // Método de pago y Cobrador / Cajero
-  doc.setFontSize(10);
+  doc.setFontSize(esCompacto ? 9.8 : 10);
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.text('Método de pago:', margin, y);
   doc.setFont('helvetica', 'normal');
   doc.text(metodoTexto, margin + 35, y);
 
-  y += 5.8;
+  y += metodoGap;
   doc.setFont('helvetica', 'bold');
   doc.text('Cobrador / Cajero:', margin, y);
   doc.setFont('helvetica', 'normal');
-  const cobradorLines = doc.splitTextToSize(cobradorTexto, contentWidth - 38);
   doc.text(cobradorLines, margin + 38, y);
-  y += Math.max(7, cobradorLines.length * 4.8 + 3);
+  y += cobradorGap;
 
   // Pie del comprobante (omite RUC cuando es Recibo sin valor fiscal)
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
   doc.line(margin, y, xRight, y);
-  y += 5.5;
+  y += footerDividerGap;
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(esCompacto ? 10.5 : 11);
   doc.setTextColor(15, 23, 42);
   doc.text('¡Gracias por su pago!', pageWidth / 2, y, { align: 'center' });
 
-  y += 5;
+  y += footerThanksGap;
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
+  doc.setFontSize(esCompacto ? 8.5 : 8.8);
   doc.setTextColor(71, 85, 105);
   const lineaPieEmpresa = esFacturaLegal
     ? `Pozo Artesiano San Gabriel (${EMPRESA_LEGAL.titular}) • RUC: ${EMPRESA_LEGAL.ruc}`
@@ -1539,7 +1653,7 @@ export function generarComprobantePagoPDF(params: ComprobantePagoPDFParams): jsP
     align: 'center',
   });
 
-  y += 4.5;
+  y += footerCompanyGap;
   doc.text(`${EMPRESA_LEGAL.ubicacion} • Regulado por ERSSAN`, pageWidth / 2, y, {
     align: 'center',
   });
@@ -1822,6 +1936,29 @@ function renderizarContenidoBoletaTermica80mm(
       doc.text(avisoLines, pageWidth / 2, y + 5, { align: 'center' });
     }
     y += boxH + 3.5;
+  }
+
+  // Bloque de alerta por consumo elevado (si aplica)
+  if (factura.alerta_consumo_elevado) {
+    y += 1.5;
+    const textoConsumoElevado = (
+      factura.texto_alerta_consumo ||
+      'CONSUMO ELEVADO — Su consumo de este mes es superior al habitual. Puede deberse a una pérdida en su propiedad. Por favor verifique.'
+    )
+      .trim()
+      .toUpperCase();
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    const consumoLines = doc.splitTextToSize(textoConsumoElevado, contentWidth - 4);
+    const boxConsumoH = consumoLines.length * 3.6 + 4.2;
+    if (!soloMedir) {
+      doc.setDrawColor(153, 27, 27);
+      doc.setLineWidth(0.45);
+      doc.rect(margin, y, contentWidth, boxConsumoH);
+      doc.setTextColor(153, 27, 27);
+      doc.text(consumoLines, pageWidth / 2, y + 4.5, { align: 'center' });
+    }
+    y += boxConsumoH + 3.5;
   }
 
   dibujarSeparador(0.3);

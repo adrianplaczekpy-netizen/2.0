@@ -58,7 +58,6 @@ import {
 import {
   validarSolicitudFacturaIndividual,
   calcularSiguienteSecuencialFactura,
-  extraerSecuencialFacturaSET,
   formatearNumeroFactura,
   formatearNumeroFacturaSET,
   generarSiguienteNumeroFacturaLegal7Digitos,
@@ -737,22 +736,33 @@ class DatabaseEngine {
         };
       });
 
-      const planes_financiamiento: PlanFinanciamiento[] = (planesRes?.data || []).map((p: any) => ({
-        id: p.id,
-        medidor_id: p.medidor_id,
-        cliente_id: p.cliente_id,
-        tipo: p.tipo,
-        descripcion: p.descripcion,
-        monto_total: Number(p.monto_total),
-        cantidad_cuotas: Number(p.cantidad_cuotas),
-        monto_cuota: Number(p.monto_cuota),
-        periodo_inicio: p.periodo_inicio,
-        cuotas_pagadas: Number(p.cuotas_pagadas || 0),
-        estado: p.estado,
-        registrado_por: p.registrado_por,
-        fecha_registro: p.fecha_registro,
-        motivo_anulacion: p.motivo_anulacion,
-      }));
+      const planes_financiamiento: PlanFinanciamiento[] = (planesRes?.data || []).map((p: any) => {
+        const cuotasPagadasNum = Number(p.cuotas_pagadas || 0);
+        const cantidadCuotasNum = Number(p.cantidad_cuotas);
+        const estadoNormalizado: PlanFinanciamiento['estado'] =
+          p.estado === 'anulado'
+            ? 'anulado'
+            : p.estado === 'completado' ||
+                (cantidadCuotasNum > 0 && cuotasPagadasNum >= cantidadCuotasNum)
+              ? 'completado'
+              : 'activo';
+        return {
+          id: p.id,
+          medidor_id: p.medidor_id,
+          cliente_id: p.cliente_id,
+          tipo: p.tipo,
+          descripcion: p.descripcion,
+          monto_total: Number(p.monto_total),
+          cantidad_cuotas: cantidadCuotasNum,
+          monto_cuota: Number(p.monto_cuota),
+          periodo_inicio: p.periodo_inicio,
+          cuotas_pagadas: cuotasPagadasNum,
+          estado: estadoNormalizado,
+          registrado_por: p.registrado_por,
+          fecha_registro: p.fecha_registro,
+          motivo_anulacion: p.motivo_anulacion,
+        };
+      });
 
       this.data = {
         clientes,
@@ -3031,6 +3041,8 @@ class DatabaseEngine {
     const periodoConsumo = factura.periodo_consumo || factura.periodo_facturado;
     const saldoPendiente = factura.saldo_pendiente ?? factura.saldo ?? factura.total;
 
+    // NO enviar numero_factura en el INSERT: el trigger trg_asignar_numero_factura_set
+    // de PostgreSQL es el único encargado de asignar la numeración secuencial SET.
     return {
       id: factura.id,
       medidor_id: factura.medidor_id,
@@ -3048,36 +3060,38 @@ class DatabaseEngine {
       alerta_consumo_elevado: Boolean(factura.alerta_consumo_elevado),
       texto_alerta_consumo: factura.texto_alerta_consumo ?? null,
       numero_boleta_medidor: factura.numero_boleta_medidor ?? 1,
-      numero_factura: factura.numero_factura ?? null,
       lectura_anterior: factura.lectura_anterior ?? null,
       lectura_actual: factura.lectura_actual ?? null,
       consumo_m3: factura.consumo_m3 ?? null,
     };
   }
 
-  private async obtenerSiguienteSecuencialFacturaSETAsync(sb?: any): Promise<number> {
-    let seq = calcularSiguienteSecuencialFactura(this.data.facturas);
-    if (sb && typeof sb.from === 'function') {
-      try {
-        const tableQuery = sb.from('facturas');
-        if (tableQuery && typeof tableQuery.select === 'function') {
-          const sel = tableQuery.select('numero_factura');
-          if (sel && typeof sel.not === 'function') {
-            const { data } = await sel
-              .not('numero_factura', 'is', null)
-              .order('numero_factura', { ascending: false })
-              .limit(1);
-            if (Array.isArray(data) && data.length > 0 && data[0]?.numero_factura) {
-              const remoteSeq = extraerSecuencialFacturaSET(data[0].numero_factura) + 1;
-              if (remoteSeq > seq) seq = remoteSeq;
-            }
-          }
+  private async asegurarSesionSupabaseActiva(sb: any): Promise<void> {
+    if (!sb?.auth || typeof sb.auth.getSession !== 'function') return;
+
+    const { data, error } = await sb.auth.getSession();
+    const session = data?.session;
+    const expiraPronto =
+      typeof session?.expires_at === 'number' &&
+      session.expires_at * 1000 <= Date.now() + 60_000;
+    const faltaAccessToken = Boolean(
+      typeof sb.auth.refreshSession === 'function' && (!session?.access_token || expiraPronto)
+    );
+
+    if (error || !session || faltaAccessToken) {
+      if (typeof sb.auth.refreshSession === 'function') {
+        const refreshed = await sb.auth.refreshSession();
+        const refreshedSession = refreshed?.data?.session;
+        if (!refreshed?.error && refreshedSession && (refreshedSession.access_token || refreshedSession.user)) {
+          return;
         }
-      } catch {
-        // Ignorar si la columna aún no existe en BD remota o en mocks de test
+      }
+      if (!session || (!session.access_token && !session.user)) {
+        throw new Error(
+          'Tu sesión en Supabase expiró o no está autenticada. Volvé a iniciar sesión para emitir la factura.'
+        );
       }
     }
-    return seq;
   }
 
   public async persistirFacturaGeneradaSupabase(params: {
@@ -3086,6 +3100,7 @@ class DatabaseEngine {
     cargosFacturadosIds: string[];
     medidorId: string;
     estadoMedidor: EstadoMedidor;
+    actualizarEstadoMedidor?: boolean;
     facturaAnteriorARefinanciar?: {
       id: string;
       periodo_facturado: string;
@@ -3101,11 +3116,21 @@ class DatabaseEngine {
       cargosFacturadosIds,
       medidorId,
       estadoMedidor,
+      actualizarEstadoMedidor = true,
       facturaAnteriorARefinanciar,
     } = params;
 
-    // 1. Insertar factura primero (padre requerido por FK de detalle_factura y cargos_pendientes)
+    // 0. Asegurar cliente autenticado y JWT vigente (refresca si expiró antes de insertar)
+    try {
+      await this.asegurarSesionSupabaseActiva(sb);
+    } catch (authErr: any) {
+      return `Error persistiendo factura ${factura.id}: ${authErr?.message || 'Sesión no autenticada'}`;
+    }
+
+    // 1. Insertar factura primero (padre requerido por FK de detalle_factura y cargos_pendientes).
+    // Nunca enviar numero_factura: PostgreSQL (trg_asignar_numero_factura_set) lo asigna y .select().single() lo devuelve.
     const insertPayload = this.buildFacturaInsertPayload(factura);
+    delete insertPayload.numero_factura;
 
     const extraerColumnaFaltante = (msg?: string | null): string | null => {
       if (!msg) return null;
@@ -3118,20 +3143,59 @@ class DatabaseEngine {
       return null;
     };
 
+    const esErrorRls = (err?: { message?: string; code?: string } | null): boolean =>
+      Boolean(
+        err &&
+          (err.code === '42501' ||
+            /row-level security policy/i.test(err.message || '') ||
+            /permission denied/i.test(err.message || ''))
+      );
+
+    const ejecutarInsertFactura = async (conReturningSelect: boolean) => {
+      const insertQuery = sb.from('facturas').insert({ ...insertPayload });
+      if (conReturningSelect && insertQuery && typeof insertQuery.select === 'function') {
+        const selQuery = insertQuery.select();
+        return selQuery && typeof selQuery.single === 'function'
+          ? await selQuery.single()
+          : await selQuery;
+      }
+      return await insertQuery;
+    };
+
     // Solo columnas opcionales/transicionales pueden omitirse si NO existen en la tabla remota.
     // NUNCA quitar periodo_consumo porque falte lectura_id o monto_pagado.
     const columnasTransicionalesOpcionales = new Set([
       'lectura_id',
       'monto_pagado',
       'periodo_consumo',
-      'numero_factura',
     ]);
-    let facErr: { message?: string } | null = null;
+    let facErr: { message?: string; code?: string } | null = null;
+    let yaRefrescoPorRls = false;
+    let usarReturningSelect = true;
 
-    for (let intento = 0; intento < 4; intento++) {
-      const res = await sb.from('facturas').insert({ ...insertPayload });
-      facErr = res.error || null;
-      if (!facErr) break;
+    for (let intento = 0; intento < 6; intento++) {
+      const res = await ejecutarInsertFactura(usarReturningSelect);
+      facErr = res?.error || null;
+      if (!facErr) {
+        const filaInsertada = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        if (filaInsertada?.numero_factura) {
+          factura.numero_factura = String(filaInsertada.numero_factura);
+        }
+        break;
+      }
+
+      if (esErrorRls(facErr)) {
+        if (!yaRefrescoPorRls && typeof sb.auth?.refreshSession === 'function') {
+          yaRefrescoPorRls = true;
+          await sb.auth.refreshSession();
+          continue;
+        }
+        // Si facturas_select aún bloquea RETURNING al rol 'lectura', reintentar INSERT sin .select()
+        if (usarReturningSelect) {
+          usarReturningSelect = false;
+          continue;
+        }
+      }
 
       const columnaFaltante = extraerColumnaFaltante(facErr.message);
       if (
@@ -3223,18 +3287,28 @@ class DatabaseEngine {
       );
     }
 
-    promesas.push(
-      Promise.resolve(
-        sb
-          .from('medidores')
-          .update({
-            estado: estadoMedidor,
-          })
-          .eq('id', medidorId)
-      ).then(({ error }) =>
-        error ? `Error actualizando estado del medidor (${medidorId}): ${error.message}` : null
-      )
-    );
+    if (actualizarEstadoMedidor) {
+      promesas.push(
+        Promise.resolve(
+          sb
+            .from('medidores')
+            .update({
+              estado: estadoMedidor,
+            })
+            .eq('id', medidorId)
+        ).then(({ error }) => {
+          if (!error) return null;
+          if (esErrorRls(error)) {
+            console.warn(
+              `[DatabaseEngine] Sin permiso RLS para actualizar estado del medidor (${medidorId}); se conserva la factura persistida:`,
+              error.message
+            );
+            return null;
+          }
+          return `Error actualizando estado del medidor (${medidorId}): ${error.message}`;
+        })
+      );
+    }
 
     const errores = (await Promise.all(promesas)).filter((e): e is string => Boolean(e));
     if (errores.length > 0) {
@@ -3375,9 +3449,12 @@ class DatabaseEngine {
 
     const tarifa = this.getTarifaParaFecha(fechaEmision);
     const fechaEjecucion = new Date().toISOString();
+    const fechaEmisionEfectiva = fechaEmision || `${periodo}-01`;
+    const hoyIso = new Date().toISOString().slice(0, 10);
+    const fechaEmisionIso = fechaEmisionEfectiva.slice(0, 10);
     const fechaReferenciaFacturacion = fechaEmision
       ? new Date(`${fechaEmision.slice(0, 10)}T12:00:00Z`)
-      : new Date();
+      : new Date(`${fechaEmisionIso > hoyIso ? fechaEmisionIso : hoyIso}T12:00:00Z`);
     let siguienteSecuencialSET = Math.max(
       calcularSiguienteSecuencialFactura(this.data.facturas),
       secuencialInicialSET || 1
@@ -3575,8 +3652,11 @@ class DatabaseEngine {
               .map((f) => Number(f.numero_boleta_medidor) || 0)
           ) + 1;
 
-        // Cálculo estricto según pliego técnico
-        const numeroFacturaSET = formatearNumeroFacturaSET(siguienteSecuencialSET++);
+        // Cálculo estricto según pliego técnico (si hay Supabase, PostgreSQL asigna numero_factura al insertar)
+        const numeroFacturaSET =
+          supabase && isSupabaseConfigured
+            ? null
+            : formatearNumeroFacturaSET(siguienteSecuencialSET++);
         const resultado = calcularFacturaIndividual({
           medidor,
           clienteId: medidor.cliente_id,
@@ -3587,7 +3667,8 @@ class DatabaseEngine {
           cargosPendientes,
           planesFinanciamiento: planesActivos,
           tarifa,
-          fechaEmision,
+          fechaEmision: fechaEmisionEfectiva,
+          fechaReferencia: fechaReferenciaFacturacion,
           correlativoPorMedidor: correlativo,
           numeroFactura: numeroFacturaSET,
         });
@@ -3620,6 +3701,7 @@ class DatabaseEngine {
         }
 
         // Actualizar estado del medidor
+        const estadoMedidorAnterior = medidor.estado;
         medidor.estado = resultado.nuevoEstadoMedidor;
 
         // Persistir en Supabase garantizando orden FK: facturas -> detalle_factura / cargos / medidores / refinanciada N-1
@@ -3631,6 +3713,7 @@ class DatabaseEngine {
               cargosFacturadosIds: resultado.cargosFacturadosIds,
               medidorId: medidor.id,
               estadoMedidor: medidor.estado,
+              actualizarEstadoMedidor: resultado.nuevoEstadoMedidor !== estadoMedidorAnterior,
               facturaAnteriorARefinanciar: resultado.facturaAnteriorARefinanciar,
             })
           );
@@ -3714,14 +3797,9 @@ class DatabaseEngine {
         await this.cargarDetallesFacturasDesdeSupabase(supabase, facturasSinDetalles);
       }
     }
-    let secuencialInicialSET: number | undefined;
-    if (supabase && isSupabaseConfigured) {
-      secuencialInicialSET = await this.obtenerSiguienteSecuencialFacturaSETAsync(supabase);
-    }
     const { resumen, persistPromises } = this.ejecutarFacturacionMensualInterno(
       periodo,
-      fechaEmision,
-      secuencialInicialSET
+      fechaEmision
     );
     if (persistPromises.length > 0) {
       const msgs = await Promise.all(persistPromises);
@@ -3731,6 +3809,8 @@ class DatabaseEngine {
         this.notify();
         throw new Error(`Algunas operaciones de guardado en Supabase fallaron: ${errs[0]}`);
       }
+      this.saveData(this.data);
+      this.notify();
     }
     return resumen;
   }
@@ -3818,9 +3898,11 @@ class DatabaseEngine {
     }
 
     const fechaEmisionEfectiva = params.fechaEmision || `${periodoFacturado}-01`;
+    const hoyIso = new Date().toISOString().slice(0, 10);
+    const fechaEmisionIso = fechaEmisionEfectiva.slice(0, 10);
     const fechaReferencia = params.fechaEmision
       ? new Date(`${params.fechaEmision.slice(0, 10)}T12:00:00Z`)
-      : new Date();
+      : new Date(`${fechaEmisionIso > hoyIso ? fechaEmisionIso : hoyIso}T12:00:00Z`);
     const tarifa = this.getTarifaParaFecha(fechaEmisionEfectiva);
 
     const lecturasAnteriores = this.data.lecturas
@@ -3878,9 +3960,9 @@ class DatabaseEngine {
           .map((f) => Number(f.numero_boleta_medidor) || 0)
       ) + 1;
 
-    const secuencialSET = sb
-      ? await this.obtenerSiguienteSecuencialFacturaSETAsync(sb)
-      : calcularSiguienteSecuencialFactura(this.data.facturas);
+    const numeroFacturaInicial = sb
+      ? null
+      : formatearNumeroFacturaSET(calcularSiguienteSecuencialFactura(this.data.facturas));
 
     const resultado = calcularFacturaIndividual({
       medidor,
@@ -3895,7 +3977,7 @@ class DatabaseEngine {
       fechaEmision: fechaEmisionEfectiva,
       fechaReferencia,
       correlativoPorMedidor: correlativo,
-      numeroFactura: formatearNumeroFacturaSET(secuencialSET),
+      numeroFactura: numeroFacturaInicial,
     });
 
     if (sb) {
@@ -3905,6 +3987,7 @@ class DatabaseEngine {
         cargosFacturadosIds: resultado.cargosFacturadosIds,
         medidorId: medidor.id,
         estadoMedidor: resultado.nuevoEstadoMedidor,
+        actualizarEstadoMedidor: resultado.nuevoEstadoMedidor !== medidor.estado,
         facturaAnteriorARefinanciar: resultado.facturaAnteriorARefinanciar,
         clientOverride: params.clientOverride,
       });
@@ -4749,6 +4832,15 @@ class DatabaseEngine {
         }
       }
 
+      const cuotasAntesPorPlan = new Map<string, number>();
+      const estadoAntesPorPlan = new Map<string, string>();
+      for (const p of this.data.planes_financiamiento || []) {
+        if (p.medidor_id === medidor.id) {
+          cuotasAntesPorPlan.set(p.id, p.cuotas_pagadas);
+          estadoAntesPorPlan.set(p.id, p.estado);
+        }
+      }
+
       const pagoId = generarUUID();
 
       const basePayload = {
@@ -4842,10 +4934,12 @@ class DatabaseEngine {
       };
       this.data.pagos.unshift(pago);
 
-      // Re-consultar factura y medidor desde Supabase para reflejar exactamente el trigger procesar_pago_factura
-      const [facRes, medRes] = await Promise.all([
+      // Re-consultar factura, medidor y planes desde Supabase para reflejar exactamente el trigger procesar_pago_factura
+      // (aplica por igual para 'factura_legal' y 'recibo_sin_valor_fiscal')
+      const [facRes, medRes, planesRes] = await Promise.all([
         sb.from('facturas').select('*').eq('id', facturaSegura.id).maybeSingle(),
         sb.from('medidores').select('estado').eq('id', medidor.id).maybeSingle(),
+        sb.from('planes_financiamiento').select('*').eq('medidor_id', medidor.id),
       ]);
 
       const estadoAnterior = medidor.estado;
@@ -4876,17 +4970,46 @@ class DatabaseEngine {
       }
 
       if (nuevoSaldo === 0) {
-        const planesActualizados = this.avanzarCuotasPlanesAlPagarFactura(medidor.id, facturaSegura);
-        for (const plan of planesActualizados) {
-          const { error: planErr } = await sb
-            .from('planes_financiamiento')
-            .update({
-              cuotas_pagadas: plan.cuotas_pagadas,
-              estado: plan.estado,
-            })
-            .eq('id', plan.id);
-          if (planErr) {
-            console.warn('[DatabaseEngine] Aviso actualizando plan de financiamiento:', planErr.message);
+        const planesDbRows = !planesRes?.error && Array.isArray(planesRes?.data) ? planesRes.data : [];
+        const triggerYaAvanzoPlanes = planesDbRows.some((p: any) => {
+          const prevCuotas = cuotasAntesPorPlan.get(p.id);
+          const prevEstado = estadoAntesPorPlan.get(p.id);
+          if (prevCuotas === undefined) return false;
+          return (
+            Number(p.cuotas_pagadas || 0) > prevCuotas ||
+            (prevEstado === 'activo' && p.estado === 'completado')
+          );
+        });
+
+        if (triggerYaAvanzoPlanes) {
+          for (const pDb of planesDbRows) {
+            const idxLocal = (this.data.planes_financiamiento || []).findIndex((p) => p.id === pDb.id);
+            if (idxLocal >= 0) {
+              const cuotasPagadasNum = Number(pDb.cuotas_pagadas || 0);
+              const cantidadCuotasNum = Number(pDb.cantidad_cuotas);
+              this.data.planes_financiamiento[idxLocal].cuotas_pagadas = cuotasPagadasNum;
+              this.data.planes_financiamiento[idxLocal].estado =
+                pDb.estado === 'anulado'
+                  ? 'anulado'
+                  : pDb.estado === 'completado' ||
+                      (cantidadCuotasNum > 0 && cuotasPagadasNum >= cantidadCuotasNum)
+                    ? 'completado'
+                    : 'activo';
+            }
+          }
+        } else {
+          const planesActualizados = this.avanzarCuotasPlanesAlPagarFactura(medidor.id, facturaSegura);
+          for (const plan of planesActualizados) {
+            const { error: planErr } = await sb
+              .from('planes_financiamiento')
+              .update({
+                cuotas_pagadas: plan.cuotas_pagadas,
+                estado: plan.estado,
+              })
+              .eq('id', plan.id);
+            if (planErr) {
+              console.warn('[DatabaseEngine] Aviso actualizando plan de financiamiento:', planErr.message);
+            }
           }
         }
       }
@@ -5893,6 +6016,9 @@ class DatabaseEngine {
     if (facErrMsg) {
       throw new Error(facErrMsg);
     }
+    if (facPendiente.numero_factura) {
+      facReg.numero_factura = facPendiente.numero_factura;
+    }
 
     // 4. Registrar el pago de regularización (el trigger actualiza saldo_pendiente=0, monto_pagado=total, estado='pagada')
     const pagoPayload: Record<string, any> = {
@@ -5964,8 +6090,7 @@ class DatabaseEngine {
     const sb = options?.clientOverride || (supabase && isSupabaseConfigured ? supabase : null);
     const prep = this.prepararReconexion(medidorId, cobradorOOpciones);
     if (sb) {
-      const secuencialSET = await this.obtenerSiguienteSecuencialFacturaSETAsync(sb);
-      prep.facReg.numero_factura = formatearNumeroFacturaSET(secuencialSET);
+      prep.facReg.numero_factura = null;
     }
     await this.persistirReconexionSupabaseAsync(prep, options?.clientOverride);
     return this.aplicarReconexionEnMemoria(prep);
@@ -7286,7 +7411,7 @@ class DatabaseEngine {
       } else if (det.concepto === 'otros_trabajos' && !det.cargo_pendiente_id) {
         const descDetalle = (det.descripcion || '').trim();
         const matchCuota = /\(\s*cuota\s+(\d+)\s+de\s+(\d+)\s*\)/i.exec(descDetalle);
-        const tieneMarcaCuota = Boolean(matchCuota) || descDetalle.startsWith('Trabajo:');
+        const tieneMarcaCuota = Boolean(matchCuota) || /^trabajo:/i.test(descDetalle);
         if (!tieneMarcaCuota) continue;
 
         const cuotaEnDetalle = matchCuota ? parseInt(matchCuota[1], 10) : null;
@@ -7659,8 +7784,15 @@ class DatabaseEngine {
       .map((p) => {
         const m = medidoresMap.get(p.medidor_id);
         const cli = clientesMap.get(p.cliente_id) || (m ? clientesMap.get(m.cliente_id) : undefined);
+        const estadoReal: PlanFinanciamiento['estado'] =
+          p.estado === 'anulado'
+            ? 'anulado'
+            : p.estado === 'completado' || (p.cantidad_cuotas > 0 && p.cuotas_pagadas >= p.cantidad_cuotas)
+              ? 'completado'
+              : 'activo';
         return {
           ...p,
+          estado: estadoReal,
           numeroMedidor: m?.numero_medidor || 0,
           medidorDireccion: m?.direccion || '',
           clienteNombre: cli?.nombre_completo || 'Cliente Desconocido',
@@ -8378,7 +8510,11 @@ class DatabaseEngine {
 
     const periodo = lectura.periodo || lectura.fecha_lectura.slice(0, 7);
     const fechaEmision = lectura.fecha_lectura || `${periodo}-01`;
-    const fechaReferencia = new Date(`${fechaEmision.slice(0, 10)}T12:00:00Z`);
+    const hoyIsoTicket = new Date().toISOString().slice(0, 10);
+    const fechaEmisionIsoTicket = fechaEmision.slice(0, 10);
+    const fechaReferencia = new Date(
+      `${fechaEmisionIsoTicket > hoyIsoTicket ? fechaEmisionIsoTicket : hoyIsoTicket}T12:00:00Z`
+    );
     const tarifa = this.getTarifaParaFecha(fechaEmision);
 
     const lecturasAnteriores = this.data.lecturas

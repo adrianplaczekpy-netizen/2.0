@@ -16,6 +16,7 @@ import {
 import {
   TARIFAS_DEFAULT,
   esFacturaVencida,
+  obtenerSaldoPendienteFactura,
   calcularDeudaYMoraConsolidadaPeriodoN,
 } from './billingRules';
 import { formatearNumeroFacturaSET } from './facturacionHelpers';
@@ -62,7 +63,7 @@ export interface CalculoFacturaParams {
   tarifa?: TarifaConfig;
   fechaEmision?: string; // YYYY-MM-DD
   correlativoPorMedidor: number;
-  numeroFactura?: string; // Formato oficial SET: 001-002-0000001
+  numeroFactura?: string | null; // Formato oficial SET: 001-002-0000001 (null si lo asigna BD)
   fechaReferencia?: Date; // Para evaluar vencimiento de facturas pasadas
   facturaId?: string; // UUID opcional pregenerado
 }
@@ -264,12 +265,18 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
   const year = parseInt(yearStr, 10);
   const month = parseInt(monthStr, 10);
   const fechaEmision = params.fechaEmision || `${year}-${String(month).padStart(2, '0')}-01`;
+  const fechaRefIso = fechaRef.toISOString().slice(0, 10);
+  const fechaEmisionIso = fechaEmision.slice(0, 10);
+  const fechaEvaluacion =
+    fechaEmisionIso > fechaRefIso ? new Date(`${fechaEmisionIso}T12:00:00Z`) : fechaRef;
 
   // -------------------------------------------------------------------------
   // b y c previas: Consolidación de deuda anterior y mora del período N-1
   // 1) deuda_anterior = saldo_pendiente_N-1 - mora_de_N-1
-  // 2) mora_N = mora_de_N-1 + (monto_mora_fijo si N-1 está vencida)
-  // 3) factura N-1 pasa a estado = 'refinanciada', saldo_pendiente = 0
+  // 2) mora_N = mora_de_N-1 + (monto_mora_fijo si N-1 sigue impaga
+  //    [estado !== 'pagada' && !== 'anulada' && !== 'refinanciada' && saldo_pendiente > 0]
+  //    y fecha_vencimiento < fechaActual || fechaEmision, sin duplicar mora previa)
+  // 3) factura N-1 queda marcada para pasar a estado = 'refinanciada', saldo_pendiente = 0
   // -------------------------------------------------------------------------
   const {
     deudaAnteriorMonto,
@@ -282,14 +289,20 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
     periodoActual: params.periodo,
     tarifa,
     fechaReferencia: fechaRef,
+    fechaEmision,
     moraCongelada: params.medidor.mora_congelada,
   });
 
   // -------------------------------------------------------------------------
   // 5. Detección de 3ra boleta (por cantidad de vencidas o moras acumuladas)
   // -------------------------------------------------------------------------
-  const facturasVencidasImpagas = params.facturasImpagasAnteriores.filter((f) =>
-    esFacturaVencida(f, fechaRef)
+  const facturasVencidasImpagas = params.facturasImpagasAnteriores.filter(
+    (f) =>
+      f.estado !== 'pagada' &&
+      f.estado !== 'anulada' &&
+      f.estado !== 'refinanciada' &&
+      obtenerSaldoPendienteFactura(f) > 0 &&
+      esFacturaVencida(f, fechaEvaluacion)
   );
 
   const cantVencidasImpagas = facturasVencidasImpagas.length;
@@ -633,7 +646,10 @@ export function calcularFacturaIndividual(params: CalculoFacturaParams): Calculo
     alerta_consumo_elevado: alertaConsumoElevado,
     texto_alerta_consumo: textoAlertaConsumo,
     numero_boleta_medidor: params.correlativoPorMedidor,
-    numero_factura: params.numeroFactura || formatearNumeroFacturaSET(params.correlativoPorMedidor),
+    numero_factura:
+      params.numeroFactura === null
+        ? null
+        : params.numeroFactura || formatearNumeroFacturaSET(params.correlativoPorMedidor),
     detalles,
     lectura_anterior: lecturaAnterior,
     lectura_actual: lecturaActual,

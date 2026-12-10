@@ -29,6 +29,7 @@ import {
   triggerNativeCameraInput,
 } from '../utils/cameraHelper';
 import { generarBoletaTermica80mm } from './pdfService';
+import { SCHEMA_SQL } from './schemaSql';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -1268,7 +1269,7 @@ test('17. Períodos de historial son dinámicos ordenados descendentemente y sin
   assert.match(viewSource, /listaLectoresOpciones\.map/);
 });
 
-test('18. Botón "Ver boleta" en LecturasMobileView genera SIEMPRE Ticket Térmico 80mm sin condicional de estado (y FacturaDetalleModal conserva A5 para pagadas)', () => {
+test('18. Botón "Ver boleta" en LecturasMobileView genera SIEMPRE Ticket Térmico 80mm y FacturaDetalleModal limpia botonera A4/A5 a Ticket 80mm', () => {
   const lecturasViewPath = path.resolve(process.cwd(), 'src/components/LecturasMobileView.tsx');
   const lecturasSource = fs.readFileSync(lecturasViewPath, 'utf8');
 
@@ -1292,10 +1293,21 @@ test('18. Botón "Ver boleta" en LecturasMobileView genera SIEMPRE Ticket Térmi
   assert.match(fnBody, /detalles:/);
   assert.match(fnBody, /descargarPdfDocumento\s*\(/);
 
-  // FacturaDetalleModal debe conservar la lógica de Recibo A5 cuando la factura está pagada
+  // FacturaDetalleModal debe usar siempre Ticket 80mm en handleDescargarTicket (solo descarga) y handleImprimirTicket (solo iframe print) sin botón A4
   const modalPath = path.resolve(process.cwd(), 'src/components/FacturaDetalleModal.tsx');
   const modalSource = fs.readFileSync(modalPath, 'utf8');
-  assert.match(modalSource, /if\s*\(factura\.estado === 'pagada'\)[\s\S]*?generarComprobantePagoPDF/);
+  assert.equal(modalSource.includes('descargarBoletaServer'), false);
+  assert.equal(modalSource.includes('imprimirBoletaServer'), false);
+  assert.match(modalSource, /const handleDescargarTicket =/);
+  assert.match(modalSource, /const handleImprimirTicket =/);
+  const dlMatch = modalSource.match(/const handleDescargarTicket =[\s\S]*?\n\s*\};/);
+  const prMatch = modalSource.match(/const handleImprimirTicket =[\s\S]*?\n\s*\};/);
+  assert.ok(dlMatch && prMatch);
+  assert.match(dlMatch![0], /descargarPdfDocumento/);
+  assert.equal(dlMatch![0].includes('iframe'), false);
+  assert.match(prMatch![0], /pdfDocToValidBlob/);
+  assert.match(prMatch![0], /iframe\.contentWindow\?\.print\(\)/);
+  assert.equal(prMatch![0].includes('descargarPdfDocumento'), false);
 
   // Verificar que generarBoletaTermica80mm produce siempre ticket de 80mm para pagada, pendiente y vencida
   const cliente = {
@@ -1467,13 +1479,28 @@ test('20. Confirmar lectura persiste factura real en Supabase con períodos edit
   assert.match(fnBody, /db\.getFacturaPorId\(facturaRes\.factura\.id\)/);
   assert.match(fnBody, /catch\s*\(err:\s*any\)\s*\{[\s\S]*?setLecturaConfirmadaExito\(null\)[\s\S]*?mostrarToast\('error',\s*errMsg\)/);
 
-  // Verificar que handleImprimirTicketExito imprime usando la factura persistida en DB
+  // Verificar que handleImprimirTicketExito imprime usando la factura persistida en DB y SOLO imprime (sin descargar PDF)
   const imprimirMatch = lecturasSource.match(
     /const handleImprimirTicketExito = \(\) => \{[\s\S]*?\n  \};/
   );
   assert.ok(imprimirMatch, 'Debe existir handleImprimirTicketExito');
-  assert.match(imprimirMatch![0], /db\.getFacturaPorId\(lecturaConfirmadaExito\.factura\.id\)/);
-  assert.match(imprimirMatch![0], /generarBoletaTermica80mm\s*\(\{/);
+  const imprimirBody = imprimirMatch![0];
+  assert.match(imprimirBody, /db\.getFacturaPorId\(lecturaConfirmadaExito\.factura\.id\)/);
+  assert.match(imprimirBody, /generarBoletaTermica80mm\s*\(\{/);
+  assert.match(imprimirBody, /pdfDocToValidBlob\s*\(/);
+  assert.match(imprimirBody, /URL\.createObjectURL\s*\(/);
+  assert.match(imprimirBody, /document\.createElement\(\s*['"]iframe['"]\s*\)/);
+  assert.match(imprimirBody, /iframe\.contentWindow\?\.print\(\)/);
+  assert.equal(
+    imprimirBody.includes('descargarPdfDocumento'),
+    false,
+    'handleImprimirTicketExito NO debe descargar el archivo PDF al presionar Imprimir Ticket'
+  );
+  assert.equal(
+    /\.save\s*\(/.test(imprimirBody),
+    false,
+    'handleImprimirTicketExito NO debe llamar a doc.save()'
+  );
 
   // 3. Prueba end-to-end contra Supabase mock: lectura en 2026-12-09 con períodos editados 2026-11 -> 2026-12
   db.clearData();
@@ -1575,6 +1602,33 @@ test('20. Confirmar lectura persiste factura real en Supabase con períodos edit
   assert.equal(db.getFullData().facturas.length, facturasAntesError);
 });
 
+test('Test 21: schema.sql y SCHEMA_SQL permiten al rol lectura persistir facturas desde Lecturas (RLS)', () => {
+  const schemaDisk = fs.readFileSync(path.resolve(process.cwd(), 'supabase/schema.sql'), 'utf8');
+  assert.equal(SCHEMA_SQL, schemaDisk, 'src/services/schemaSql.ts debe estar sincronizado con supabase/schema.sql');
 
+  // 1. Política INSERT en facturas reemplaza facturas_insert_admin por facturas_insert_roles con admin y lectura
+  assert.match(SCHEMA_SQL, /DROP POLICY IF EXISTS "facturas_insert_admin" ON public\.facturas;/);
+  assert.match(
+    SCHEMA_SQL,
+    /CREATE POLICY "facturas_insert_roles"\s+ON public\.facturas FOR INSERT TO authenticated\s+WITH CHECK \(\s*public\.get_user_rol\(auth\.uid\(\)\) IN \('admin', 'lectura'\)\s*\);/
+  );
+  assert.doesNotMatch(SCHEMA_SQL, /CREATE POLICY "facturas_insert_admin"/);
 
-
+  // 2. Políticas complementarias para persistir detalle_factura, consolidar factura N-1 y marcar cargos_pendientes
+  assert.match(
+    SCHEMA_SQL,
+    /CREATE POLICY "facturas_select"\s+ON public\.facturas FOR SELECT TO authenticated\s+USING \(public\.get_user_rol\(auth\.uid\(\)\) IN \('admin', 'cobrador', 'lectura'\)\);/
+  );
+  assert.match(
+    SCHEMA_SQL,
+    /CREATE POLICY "facturas_update_roles"\s+ON public\.facturas FOR UPDATE TO authenticated\s+USING \(public\.get_user_rol\(auth\.uid\(\)\) IN \('admin', 'lectura'\)\)\s+WITH CHECK \(\s*public\.is_admin\(\)\s+OR \(\s*public\.get_user_rol\(auth\.uid\(\)\) = 'lectura'\s+AND estado = 'refinanciada'\s+AND saldo_pendiente = 0\s*\)\s*\);/
+  );
+  assert.match(
+    SCHEMA_SQL,
+    /CREATE POLICY "detalle_factura_insert_roles"\s+ON public\.detalle_factura FOR INSERT TO authenticated\s+WITH CHECK \(\s*public\.get_user_rol\(auth\.uid\(\)\) IN \('admin', 'lectura'\)\s*\);/
+  );
+  assert.match(
+    SCHEMA_SQL,
+    /CREATE POLICY "cargos_pendientes_update_roles"\s+ON public\.cargos_pendientes FOR UPDATE TO authenticated\s+USING \(public\.get_user_rol\(auth\.uid\(\)\) IN \('admin', 'lectura'\)\)\s+WITH CHECK \(\s*public\.is_admin\(\)\s+OR \(\s*public\.get_user_rol\(auth\.uid\(\)\) = 'lectura'\s+AND estado = 'facturado'\s*\)\s*\);/
+  );
+});

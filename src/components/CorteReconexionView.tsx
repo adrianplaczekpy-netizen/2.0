@@ -268,7 +268,7 @@ export const CorteReconexionView: React.FC = () => {
                 Proceso de Reconexión de Medidores Cortados:
               </span>
               <span>
-                Para restablecer el servicio, el titular debe cancelar: 1) Todas las facturas pendientes + 2) Mora congelada + 3) Tasa obligatoria de reconexión (60.000 Gs.).
+                Para restablecer el servicio, el titular debe cancelar: 1) Saldo de facturas pendientes (mora incluida) + 2) Tasa obligatoria de reconexión (60.000 Gs.) + 3) ERSSAN (2%).
                 Una vez confirmado, el medidor volverá al estado ACTIVO.
               </span>
             </div>
@@ -307,8 +307,10 @@ export const CorteReconexionView: React.FC = () => {
 
                       {/* Desglose de Liquidación */}
                       <div className="text-[11px] text-stone-600 flex flex-wrap gap-x-3 pt-1">
-                        <span>Facturas: {formatGs(m.liquidacion.subtotalFacturas)}</span>
-                        <span>Mora congelada: {formatGs(m.liquidacion.mora)}</span>
+                        <span>Facturas (mora incluida): {formatGs(m.liquidacion.subtotalFacturas)}</span>
+                        {m.liquidacion.mora > 0 && (
+                          <span>Mora adicional: {formatGs(m.liquidacion.mora)}</span>
+                        )}
                         <span>Reconexión: {formatGs(m.liquidacion.montoReconexion)}</span>
                         {m.liquidacion.subtotalCargos > 0 && (
                           <span>Otros cargos: {formatGs(m.liquidacion.subtotalCargos)}</span>

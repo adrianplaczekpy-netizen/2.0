@@ -715,6 +715,187 @@ test('10. CajaCobranzasView ordena Datos del Medidor arriba -> Historial de Pago
   assert.ok(cajaSrc.includes('Ticket_80mm_'), 'Nombre de descarga debe corresponder al ticket de 80mm');
 });
 
+test('11. CajaCobranzasView handleConfirmarCobro imprime SOLO el PDF generado en iframe oculto (normal y Concepto Personalizado) sin usar window.print()', async () => {
+  const cajaSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/CajaCobranzasView.tsx'), 'utf8');
 
+  const confirmarMatch = cajaSrc.match(
+    /const handleConfirmarCobro = async \(\) => \{[\s\S]*?\n  \};/
+  );
+  assert.ok(confirmarMatch, 'Debe existir handleConfirmarCobro en CajaCobranzasView.tsx');
+  const confirmarBody = confirmarMatch![0];
 
+  assert.equal(
+    confirmarBody.includes('window.print'),
+    false,
+    'handleConfirmarCobro NO debe llamar a window.print() para evitar imprimir la pantalla'
+  );
+  assert.equal(
+    confirmarBody.includes('descargarPdfDocumento'),
+    false,
+    'handleConfirmarCobro NO debe descargar el archivo PDF al confirmar con auto-impresión'
+  );
+  assert.match(confirmarBody, /construirDocComprobanteActual\s*\(\s*nuevoComprobante/);
+  assert.match(confirmarBody, /doc\.output\(\s*['"]blob['"]\s*\)/);
+  assert.match(confirmarBody, /URL\.createObjectURL\(\s*blob\s*\)/);
+  assert.match(confirmarBody, /document\.createElement\(\s*['"]iframe['"]\s*\)/);
+  assert.match(confirmarBody, /iframe\.contentWindow\?\.focus\(\)/);
+  assert.match(confirmarBody, /iframe\.contentWindow\?\.print\(\)/);
+  assert.match(confirmarBody, /removeChild\(\s*iframe\s*\)/);
+  assert.match(confirmarBody, /URL\.revokeObjectURL\(\s*blobUrl\s*\)/);
+
+  // Verificar que construirDocComprobanteActual soporta tanto cobro normal como Concepto Personalizado con generarComprobantePagoPDF
+  const construirMatch = cajaSrc.match(
+    /const construirDocComprobanteActual = \([\s\S]*?\n  \};/
+  );
+  assert.ok(construirMatch, 'Debe existir construirDocComprobanteActual');
+  const construirBody = construirMatch![0];
+  assert.match(construirBody, /generarComprobantePagoPDF\s*\(\{/);
+  assert.match(construirBody, /esConceptoPersonalizado:\s*comp\.esConceptoPersonalizado/);
+  assert.match(construirBody, /conceptoPersonalizado:\s*comp\.conceptoPersonalizado/);
+
+  // Verificar generación real de Blob PDF A5 para cobro normal y concepto personalizado
+  const { generarComprobantePagoPDF } = await import('./pdfService');
+  const clienteDemo = {
+    id: CLIENTE_ID,
+    nombre_completo: 'María González',
+    documento: '4567890',
+    direccion: 'Av. Mariscal López 450',
+    telefono: '0981222333',
+    email: 'maria@example.com',
+    fecha_alta: '2026-01-05',
+  };
+  const medidorDemo = {
+    id: MEDIDOR_ID,
+    numero_medidor: 12,
+    cliente_id: CLIENTE_ID,
+    direccion: 'Av. Mariscal López 450',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'activo' as const,
+    fecha_instalacion: '2026-01-05',
+    fecha_corte: null,
+    mora_congelada: 0,
+  };
+  const facturaDemo = {
+    id: FACTURA_ID,
+    medidor_id: MEDIDOR_ID,
+    cliente_id: CLIENTE_ID,
+    periodo_consumo: '2026-10',
+    periodo_facturado: '2026-11',
+    fecha_emision: '2026-11-01',
+    fecha_vencimiento: '2026-11-30',
+    estado: 'pagada' as const,
+    total: 55080,
+    saldo_pendiente: 0,
+    monto_pagado: 55080,
+    es_tercera_boleta: false,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 1,
+    lectura_anterior: 0,
+    lectura_actual: 12,
+    consumo_m3: 12,
+    detalles: [],
+  };
+
+  const docNormal = generarComprobantePagoPDF({
+    factura: facturaDemo,
+    cliente: clienteDemo,
+    medidor: medidorDemo,
+    numeroRecibo: '001-002-0000123',
+    montoAbonado: 55080,
+    metodoPago: 'efectivo',
+    cobradorNombre: 'Lic. Ramona Benítez',
+    saldoRestante: 0,
+    tipoComprobante: 'factura_legal',
+    esConceptoPersonalizado: false,
+  });
+  const blobNormal = docNormal.output('blob');
+  assert.ok(blobNormal.size > 500, 'PDF normal debe generar blob no vacío');
+
+  const docPersonalizado = generarComprobantePagoPDF({
+    factura: null,
+    cliente: clienteDemo,
+    medidor: medidorDemo,
+    numeroRecibo: '001-002-0001',
+    montoAbonado: 85000,
+    metodoPago: 'efectivo',
+    cobradorNombre: 'Lic. Ramona Benítez',
+    saldoRestante: 0,
+    tipoComprobante: 'recibo_sin_valor_fiscal',
+    esConceptoPersonalizado: true,
+    conceptoPersonalizado: 'Reparación de cañería',
+  });
+  const blobPersonalizado = docPersonalizado.output('blob');
+  assert.ok(blobPersonalizado.size > 500, 'PDF concepto personalizado debe generar blob no vacío');
+});
+
+test('12. CajaCobranzasView unifica botón Cobrar de boletas con Registrar Reconexión cuando medidor.estado === cortado', () => {
+  db.clearData();
+
+  const cli = db.agregarCliente({
+    nombre_completo: 'Cliente Medidor Cortado',
+    documento: '7771112',
+    direccion: 'Av. Principal 99',
+    telefono: '0981777111',
+    email: 'cortado@example.com',
+  });
+  const med = db.agregarMedidor({
+    cliente_id: cli.id,
+    numero_medidor: 615,
+    fecha_instalacion: '2026-01-01',
+    direccion: 'Av. Principal 99',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    estado: 'cortado',
+  });
+  med.mora_congelada = 6000;
+
+  db.getFullData().facturas.push({
+    id: 'fac-cortado-615',
+    medidor_id: med.id,
+    cliente_id: cli.id,
+    periodo_consumo: '2026-10',
+    periodo_facturado: '2026-11',
+    fecha_emision: '2026-11-01',
+    fecha_vencimiento: '2026-11-30',
+    estado: 'vencida',
+    total: 139289,
+    saldo_pendiente: 139289,
+    saldo: 139289,
+    monto_pagado: 0,
+    es_tercera_boleta: true,
+    alerta_consumo_elevado: false,
+    numero_boleta_medidor: 1,
+  });
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      AuthProvider,
+      null,
+      React.createElement(CajaCobranzasView, {
+        initialMedidorId: med.id,
+        onClearInitialMedidor: () => {},
+      })
+    )
+  );
+
+  // Liquidación sin doble mora: 139.289 + 60.000 = 199.289 + ERSSAN 3.986 = 203.275 Gs.
+  assert.ok(html.includes('MEDIDOR CORTADO'));
+  assert.ok(html.includes('203.275 Gs.'), 'Total Liquidación debe ser 203.275 Gs. sin doble mora');
+  assert.ok(html.includes('Registrar reconexión'));
+  assert.ok(html.includes('Cobrar / Reconexión'));
+
+  const cajaSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/CajaCobranzasView.tsx'), 'utf8');
+  // Tanto abrirModalCobro como el botón de la lista de boletas deben abrir setModalReconexionOpen(true) si estado === 'cortado'
+  assert.match(
+    cajaSrc,
+    /const abrirModalCobro = \(factura: Factura\) => \{[\s\S]*?if \(medidorActual\?\.medidor\?\.estado === 'cortado'\) \{[\s\S]*?setModalReconexionOpen\(true\);[\s\S]*?return;[\s\S]*?\}/
+  );
+  assert.match(
+    cajaSrc,
+    /if \(medidorActual\.medidor\?\.estado === 'cortado'\) \{[\s\S]*?setModalReconexionOpen\(true\);[\s\S]*?\} else \{[\s\S]*?abrirModalCobro\(f\);[\s\S]*?\}/
+  );
+});
 

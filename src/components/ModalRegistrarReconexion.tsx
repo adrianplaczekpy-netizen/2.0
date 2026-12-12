@@ -373,19 +373,21 @@ export const ModalRegistrarReconexion: React.FC<Props> = ({
 
               <div className="bg-stone-50 border border-stone-200 rounded-xl p-3 sm:p-3.5 space-y-2 text-xs">
                 <div className="flex justify-between items-center text-stone-700">
-                  <span>1. Deuda anterior (última boleta impaga de {facturasImpagas.length} pendientes):</span>
+                  <span>1. Deuda de boletas impagas ({facturasImpagas.length} pendientes, mora incluida):</span>
                   <span className="font-semibold text-stone-900">
                     {formatGs(liquidacionActual.subtotalFacturas)}
                   </span>
                 </div>
+                {liquidacionActual.mora > 0 && (
+                  <div className="flex justify-between items-center text-stone-700">
+                    <span>Mora adicional:</span>
+                    <span className="font-semibold text-stone-900">
+                      {formatGs(liquidacionActual.mora)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between items-center text-stone-700">
-                  <span>2. Mora congelada (fija al momento del corte):</span>
-                  <span className="font-semibold text-stone-900">
-                    {formatGs(liquidacionActual.mora)}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center text-stone-700">
-                  <span>3. Tasa de Reconexión (pliego tarifario):</span>
+                  <span>2. Tasa de Reconexión (pliego tarifario):</span>
                   {incluirReconexion ? (
                     <span className="font-semibold text-stone-900">
                       {formatGs(liquidacionActual.montoReconexion)}
@@ -398,7 +400,7 @@ export const ModalRegistrarReconexion: React.FC<Props> = ({
                 </div>
                 {liquidacionActual.subtotalCargos > 0 && (
                   <div className="flex justify-between items-center text-stone-700">
-                    <span>4. Otros trabajos pendientes del medidor:</span>
+                    <span>3. Otros trabajos pendientes del medidor:</span>
                     <span className="font-semibold text-stone-900">
                       {formatGs(liquidacionActual.subtotalCargos)}
                     </span>

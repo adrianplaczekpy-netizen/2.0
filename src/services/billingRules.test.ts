@@ -195,17 +195,16 @@ test('7. Flujo de reconexión: genera factura de regularización completa', () =
     correlativoPorMedidor: 2,
   });
 
-  // Deuda anterior: 40.000
-  // Mora congelada: 9.000
+  // Deuda anterior: 40.000 (mora ya incluida en saldo_pendiente; NO vuelve a sumar mora_congelada)
   // Otros trabajos: 15.000
   // Reconexión: 60.000
-  // Base ERSSAN (todos los conceptos): 40.000 + 9.000 + 15.000 + 60.000 = 124.000 Gs.
-  // ERSSAN 2%: 124.000 * 2% = 2.480 Gs.
-  // Total: 124.000 + 2.480 = 126.480 Gs.
-  assert.equal(reg.factura.total, 126480);
-  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 2480);
+  // Base ERSSAN: 40.000 + 15.000 + 60.000 = 115.000 Gs.
+  // ERSSAN 2%: 115.000 * 2% = 2.300 Gs.
+  // Total: 115.000 + 2.300 = 117.300 Gs.
+  assert.equal(reg.factura.total, 117300);
+  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 2300);
   assert.ok(reg.detalles.some((d) => d.concepto === 'deuda_anterior'));
-  assert.ok(reg.detalles.some((d) => d.concepto === 'mora'));
+  assert.equal(reg.detalles.some((d) => d.concepto === 'mora'), false);
   assert.ok(reg.detalles.some((d) => d.concepto === 'otros_trabajos'));
   assert.ok(reg.detalles.some((d) => d.concepto === 'reconexion'));
   assert.ok(reg.detalles.some((d) => d.concepto === 'erssan'));
@@ -1037,9 +1036,9 @@ test('27. Factura de regularización: usa saldo_pendiente de última boleta impa
       periodo_facturado: '2026-08',
       fecha_emision: '2026-08-01',
       fecha_vencimiento: '2026-08-31',
-      estado: 'vencida',
+      estado: 'refinanciada',
       total: 36720,
-      saldo_pendiente: 36720,
+      saldo_pendiente: 0,
       es_tercera_boleta: false,
       alerta_consumo_elevado: false,
       numero_boleta_medidor: 1,
@@ -1051,9 +1050,9 @@ test('27. Factura de regularización: usa saldo_pendiente de última boleta impa
       periodo_facturado: '2026-09',
       fecha_emision: '2026-09-01',
       fecha_vencimiento: '2026-09-30',
-      estado: 'vencida',
+      estado: 'refinanciada',
       total: 120000,
-      saldo_pendiente: 120000,
+      saldo_pendiente: 0,
       es_tercera_boleta: false,
       alerta_consumo_elevado: false,
       numero_boleta_medidor: 2,
@@ -1089,14 +1088,14 @@ test('27. Factura de regularización: usa saldo_pendiente de última boleta impa
     },
   ];
 
-  // Liquidación previa (para modal): deuda = 206.550 + mora 9.000 + reconexión 60.000
-  // Base ERSSAN = 206.550 + 9.000 + 60.000 = 275.550 -> ERSSAN 2% = 5.511 -> Total = 281.061
+  // Liquidación previa (para modal): deuda = 206.550 (mora ya incluida en saldo_pendiente) + reconexión 60.000
+  // Base ERSSAN = 206.550 + 60.000 = 266.550 -> ERSSAN 2% = 5.331 -> Total = 271.881
   const liq = liquidarReconexion(medidorCortado, facturas);
   assert.equal(liq.subtotalFacturas, 206550);
-  assert.equal(liq.mora, 9000);
+  assert.equal(liq.mora, 0);
   assert.equal(liq.montoReconexion, 60000);
-  assert.equal(liq.montoErssan, 5511);
-  assert.equal(liq.totalPagar, 281061);
+  assert.equal(liq.montoErssan, 5331);
+  assert.equal(liq.totalPagar, 271881);
 
   // Generación de factura de regularización
   const reg = generarFacturaRegularizacion({
@@ -1121,16 +1120,15 @@ test('27. Factura de regularización: usa saldo_pendiente de última boleta impa
   assert.equal(detDeuda?.monto, 206550);
   assert.match(detDeuda?.descripcion || '', /2026-10/);
 
-  assert.ok(detMora, 'Debe incluir mora');
-  assert.equal(detMora?.monto, 9000);
+  assert.equal(detMora, undefined, 'NO debe agregar concepto mora manualmente en regularización');
 
   assert.ok(detReconexion, 'Debe incluir reconexion');
   assert.equal(detReconexion?.monto, 60000);
 
   assert.ok(detErssan, 'Debe incluir erssan');
-  assert.equal(detErssan?.monto, 5511);
+  assert.equal(detErssan?.monto, 5331);
 
-  assert.equal(reg.factura.total, 281061);
+  assert.equal(reg.factura.total, 271881);
 });
 
 test('28. Regularización usa saldo_pendiente en pagos parciales, evita colisiones YYYY-MM y propaga errores en confirmarReconexionAsync', async () => {
@@ -1169,10 +1167,11 @@ test('28. Regularización usa saldo_pendiente en pagos parciales, evita colision
     { monto: 10000 },
   ]);
   assert.equal(liq.subtotalFacturas, 40000);
+  assert.equal(liq.mora, 0);
   assert.equal(liq.subtotalCargos, 10000);
-  // Base ERSSAN (todos los conceptos) = 40.000 + 3.000 + 10.000 + 60.000 = 113.000 -> ERSSAN 2% = 2.260 -> Total = 115.260
-  assert.equal(liq.montoErssan, 2260);
-  assert.equal(liq.totalPagar, 115260);
+  // Base ERSSAN = 40.000 + 10.000 + 60.000 = 110.000 -> ERSSAN 2% = 2.200 -> Total = 112.200
+  assert.equal(liq.montoErssan, 2200);
+  assert.equal(liq.totalPagar, 112200);
 
   const reg = generarFacturaRegularizacion({
     medidor,
@@ -1182,12 +1181,13 @@ test('28. Regularización usa saldo_pendiente en pagos parciales, evita colision
     fechaEmision: '2026-11-17',
     correlativoPorMedidor: 2,
   });
-  assert.equal(reg.factura.total, 115260);
-  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 2260);
+  assert.equal(reg.factura.total, 112200);
+  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 2200);
   assert.equal(
     reg.detalles.find((d) => d.concepto === 'deuda_anterior')?.monto,
     40000
   );
+  assert.equal(reg.detalles.some((d) => d.concepto === 'mora'), false);
 
   // Resolución de período YYYY-MM sin colisionar con facturas no anuladas
   assert.equal(
@@ -1247,6 +1247,85 @@ test('28. Regularización usa saldo_pendiente en pagos parciales, evita colision
   // El medidor NO debe haber cambiado a 'activo' si falló Supabase
   const medTrasError = db.getMedidores().medidores.find((m) => m.id === med.id);
   assert.equal(medTrasError?.estado, 'cortado');
+});
+
+test('29. Sin doble cobro de mora en reconexión (caso real 139.289 Gs.): suma saldo_pendiente impago + reconexión 60.000 + ERSSAN 2%, sin multiplicar facturas * mora ni agregar concepto mora', () => {
+  const medidorCortado: Medidor = {
+    id: 'med-caso-real',
+    cliente_id: 'cli-real',
+    numero_medidor: 510,
+    direccion: 'Centro',
+    zona: 'Centro',
+    latitud: -25.39,
+    longitud: -57.38,
+    fecha_instalacion: '2026-01-01',
+    estado: 'cortado',
+    fecha_corte: '2026-12-01',
+    mora_congelada: 6000, // Ya está incluida en saldo_pendiente de la boleta
+  };
+
+  const facturas: Factura[] = [
+    {
+      id: 'f-real-1',
+      medidor_id: 'med-caso-real',
+      cliente_id: 'cli-real',
+      periodo_facturado: '2026-10',
+      fecha_emision: '2026-10-01',
+      fecha_vencimiento: '2026-10-31',
+      estado: 'refinanciada',
+      total: 60000,
+      saldo_pendiente: 0,
+      es_tercera_boleta: false,
+      alerta_consumo_elevado: false,
+      numero_boleta_medidor: 1,
+    },
+    {
+      id: 'f-real-2',
+      medidor_id: 'med-caso-real',
+      cliente_id: 'cli-real',
+      periodo_facturado: '2026-11',
+      fecha_emision: '2026-11-01',
+      fecha_vencimiento: '2026-11-30',
+      estado: 'vencida',
+      total: 139289,
+      saldo_pendiente: 139289, // Ya incluye los 6.000 Gs. de mora
+      es_tercera_boleta: true,
+      alerta_consumo_elevado: false,
+      numero_boleta_medidor: 2,
+    },
+  ];
+
+  // Base = 139.289 + 60.000 = 199.289 -> ERSSAN 2% = 3.986 -> Total = 203.275
+  const liq = liquidarReconexion(medidorCortado, facturas);
+  assert.equal(liq.subtotalFacturas, 139289);
+  assert.equal(liq.mora, 0);
+  assert.equal(liq.montoReconexion, 60000);
+  assert.equal(liq.montoErssan, 3986);
+  assert.equal(liq.totalPagar, 203275);
+
+  // También si hubiera dos boletas impagas sin refinananciar, suma saldo_pendiente de ambas sin multiplicar por monto_mora_fijo
+  const dosImpagas: Factura[] = [
+    { ...facturas[1], id: 'f-a', saldo_pendiente: 50000, total: 50000 },
+    { ...facturas[1], id: 'f-b', saldo_pendiente: 89289, total: 89289 },
+  ];
+  const liqDos = liquidarReconexion({ ...medidorCortado, mora_congelada: null }, dosImpagas);
+  assert.equal(liqDos.subtotalFacturas, 139289);
+  assert.equal(liqDos.mora, 0);
+  assert.equal(liqDos.totalPagar, 203275);
+
+  const reg = generarFacturaRegularizacion({
+    medidor: medidorCortado,
+    clienteId: 'cli-real',
+    facturasImpagas: facturas,
+    fechaEmision: '2026-12-12',
+    correlativoPorMedidor: 3,
+  });
+
+  assert.equal(reg.detalles.find((d) => d.concepto === 'deuda_anterior')?.monto, 139289);
+  assert.equal(reg.detalles.some((d) => d.concepto === 'mora'), false);
+  assert.equal(reg.detalles.find((d) => d.concepto === 'reconexion')?.monto, 60000);
+  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 3986);
+  assert.equal(reg.factura.total, 203275);
 });
 
 

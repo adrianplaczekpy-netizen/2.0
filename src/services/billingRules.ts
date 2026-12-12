@@ -938,7 +938,8 @@ export function calcularPeriodoSiguiente(periodo: string): string {
 
 /**
  * 7. Generación de Factura de Regularización por Reconexión:
- * Deuda anterior (usando saldo_pendiente) + mora congelada + reconexión (opcional, 60.000 Gs) + cargos pendientes + ERSSAN 2% sobre todos los conceptos
+ * Suma exacta del saldo_pendiente de las facturas impagas (que ya incluyen mora) + reconexión (opcional, 60.000 Gs) + cargos pendientes + ERSSAN 2% sobre la base.
+ * No agrega concepto 'mora' adicional ni multiplica facturas por monto_mora_fijo.
  */
 export function generarFacturaRegularizacion(params: {
   medidor: Medidor;
@@ -957,19 +958,18 @@ export function generarFacturaRegularizacion(params: {
   const facturasPendientes = params.facturasImpagas.filter(
     (f) => f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada'
   );
-  const { deudaAnteriorMonto, facturaReciente } = obtenerDeudaUltimaFacturaImpaga(facturasPendientes);
-
-  const moraCongelada =
-    params.medidor.mora_congelada !== null && params.medidor.mora_congelada !== undefined
-      ? params.medidor.mora_congelada
-      : facturasPendientes.length * tarifa.monto_mora_fijo;
+  const deudaAnteriorMonto = facturasPendientes.reduce(
+    (acc, f) => acc + obtenerSaldoPendienteFactura(f),
+    0
+  );
+  const { facturaReciente } = obtenerDeudaUltimaFacturaImpaga(facturasPendientes);
 
   const montoReconexion = incluirReconexion ? tarifa.monto_reconexion : 0;
   const cargos = params.cargosPendientes || [];
   const montoCargos = cargos.reduce((acc, c) => acc + Math.max(0, c.monto || 0), 0);
 
-  // Base ERSSAN = deuda_anterior + mora + otros_trabajos + reconexion (incluye todos los conceptos)
-  const baseErssan = deudaAnteriorMonto + moraCongelada + montoCargos + montoReconexion;
+  // Base ERSSAN = deuda_anterior (con mora ya incluida en saldo_pendiente) + otros_trabajos + reconexion
+  const baseErssan = deudaAnteriorMonto + montoCargos + montoReconexion;
   const montoErssan = calcularErssanBaseCompleta(baseErssan, tarifa.erssan_porcentaje);
   const total = baseErssan + montoErssan;
 
@@ -996,16 +996,6 @@ export function generarFacturaRegularizacion(params: {
         ? `Factura de regularización - Deuda anterior (período ${facturaReciente.periodo_facturado})`
         : 'Factura de regularización - Deuda anterior',
       monto: deudaAnteriorMonto,
-    });
-  }
-
-  if (moraCongelada > 0) {
-    detalles.push({
-      id: nuevoDetalleId(),
-      factura_id: facturaId,
-      concepto: 'mora',
-      descripcion: `Factura de regularización - Mora congelada del medidor cortado`,
-      monto: moraCongelada,
     });
   }
 
@@ -1074,6 +1064,8 @@ export function generarFacturaRegularizacion(params: {
 
 /**
  * 8. Liquidación para Reconexión de un medidor cortado:
+ * Subtotal = suma exacta del saldo_pendiente de las facturas impagas (ya incluyen mora).
+ * Solo agrega reconexión (60.000 Gs.) + cargos pendientes (si hubiera) + ERSSAN 2% sobre la base.
  */
 export function liquidarReconexion(
   medidor: Medidor,
@@ -1093,19 +1085,19 @@ export function liquidarReconexion(
   const facturasPendientes = facturasImpagas.filter(
     (f) => f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada'
   );
-  const { deudaAnteriorMonto: subtotalFacturas } = obtenerDeudaUltimaFacturaImpaga(facturasPendientes);
+  const subtotalFacturas = facturasPendientes.reduce(
+    (acc, f) => acc + obtenerSaldoPendienteFactura(f),
+    0
+  );
   const subtotalCargos = cargosPendientes.reduce(
     (acc, c) => acc + Math.max(0, Number(c.monto) || 0),
     0
   );
-  const mora =
-    medidor.mora_congelada !== null && medidor.mora_congelada !== undefined
-      ? medidor.mora_congelada
-      : facturasPendientes.length * tarifa.monto_mora_fijo;
+  const mora = 0;
   const montoReconexion = incluirReconexion ? tarifa.monto_reconexion : 0;
 
-  // Base ERSSAN incluye todos los conceptos (deuda_anterior + mora + cargos + reconexión)
-  const baseErssan = subtotalFacturas + mora + subtotalCargos + montoReconexion;
+  // Base ERSSAN = deuda impaga (con mora ya incluida) + cargos + reconexión
+  const baseErssan = subtotalFacturas + subtotalCargos + montoReconexion;
   const montoErssan = calcularErssanBaseCompleta(baseErssan, tarifa.erssan_porcentaje);
   const totalPagar = baseErssan + montoErssan;
 

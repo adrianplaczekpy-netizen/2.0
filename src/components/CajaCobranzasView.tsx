@@ -9,7 +9,7 @@ import { db } from '../services/database';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { formatGs } from '../services/billingRules';
 import { calcularMoraDinamicaAlCobro, contarBoletasVencidasAnteriores } from '../services/facturacionHelpers';
-import { Factura, MetodoPago, TipoComprobantePago } from '../types';
+import { Cliente, Factura, Medidor, MetodoPago, TipoComprobantePago } from '../types';
 import {
   descargarPdfDocumento,
   generarBoletaTermica80mm,
@@ -134,6 +134,10 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
   const moraDinamicaCobro = modalCobroFactura ? obtenerInfoMoraFactura(modalCobroFactura) : null;
 
   const abrirModalCobro = (factura: Factura) => {
+    if (medidorActual?.medidor?.estado === 'cortado') {
+      setModalReconexionOpen(true);
+      return;
+    }
     const infoMora = obtenerInfoMoraFactura(factura);
     setModalCobroFactura(factura);
     setMontoACobrarInput(String(infoMora.totalConMora));
@@ -194,6 +198,10 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
     const esPersSeleccionado = esConceptoPersonalizado;
     const conceptoPersSeleccionado = esConceptoPersonalizado ? conceptoPersonalizado.trim() : undefined;
 
+    const clienteSnapshot = medidorActual.cliente;
+    const medidorSnapshot = medidorActual.medidor;
+    const facturaSnapshotInicial = modalCobroFactura;
+
     setGuardandoCobro(true);
     try {
       const res = await db.registrarCobroAsync({
@@ -211,7 +219,7 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
         moraDinamica: !esPersSeleccionado ? infoMora.montoMora : 0,
       });
 
-      setComprobantePago({
+      const nuevoComprobante = {
         recibo: res.pago.numero_recibo || '001-002-0001',
         monto: res.pago.monto,
         metodo: metodoPago,
@@ -229,7 +237,8 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
         tipoComprobante: res.pago.tipo_comprobante || tipoComprobanteSeleccionado,
         esConceptoPersonalizado: res.pago.es_concepto_personalizado ?? esPersSeleccionado,
         conceptoPersonalizado: res.pago.concepto_personalizado || conceptoPersSeleccionado,
-      });
+      };
+      setComprobantePago(nuevoComprobante);
 
       const esPagoTotal = res.saldoRestante === 0;
       const etiquetaTipo =
@@ -261,8 +270,50 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
         await db.loadFromSupabase({ force: true });
       }
 
-      if (debeImprimir && typeof window !== 'undefined' && typeof window.print === 'function') {
-        setTimeout(() => window.print(), 150);
+      if (debeImprimir && typeof document !== 'undefined') {
+        const doc = construirDocComprobanteActual(nuevoComprobante, {
+          cliente: clienteSnapshot,
+          medidor: medidorSnapshot,
+          factura: res.factura || facturaSnapshotInicial,
+        });
+        if (doc) {
+          const blob = doc.output('blob');
+          const blobUrl = URL.createObjectURL(blob);
+          const iframe = document.createElement('iframe');
+          iframe.style.position = 'fixed';
+          iframe.style.right = '0';
+          iframe.style.bottom = '0';
+          iframe.style.width = '0';
+          iframe.style.height = '0';
+          iframe.style.border = '0';
+
+          let limpiado = false;
+          const limpiarIframe = () => {
+            if (limpiado) return;
+            limpiado = true;
+            if (iframe.parentNode) {
+              iframe.parentNode.removeChild(iframe);
+            }
+            URL.revokeObjectURL(blobUrl);
+          };
+
+          iframe.onload = () => {
+            setTimeout(() => {
+              iframe.contentWindow?.focus();
+              iframe.contentWindow?.print();
+            }, 100);
+          };
+
+          iframe.onerror = () => {
+            limpiarIframe();
+          };
+
+          iframe.src = blobUrl;
+          document.body.appendChild(iframe);
+
+          // Limpieza posterior
+          setTimeout(limpiarIframe, 60000);
+        }
       }
     } catch (e: any) {
       const errMsg = e?.message || 'Error al registrar el cobro en Supabase.';
@@ -319,22 +370,38 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
     );
   };
 
-  const construirDocComprobanteActual = () => {
-    if (!comprobantePago) return null;
-    const facBundle = comprobantePago.facturaId
-      ? db.getFacturaPorId(comprobantePago.facturaId)
+  const construirDocComprobanteActual = (
+    comp = comprobantePago,
+    fallbacks?: {
+      cliente?: Cliente;
+      medidor?: Medidor;
+      factura?: Factura | null;
+    }
+  ) => {
+    if (!comp) return null;
+    const facBundle = comp.facturaId
+      ? db.getFacturaPorId(comp.facturaId)
       : null;
-    const medDetalle = db.getMedidorDetalle(comprobantePago.medidorId);
-    const cliente = facBundle?.cliente || medDetalle?.cliente || medidorActual?.cliente;
-    const medidor = facBundle?.medidor || medDetalle?.medidor || medidorActual?.medidor;
-    const factura = comprobantePago.esConceptoPersonalizado
+    const medDetalle = db.getMedidorDetalle(comp.medidorId);
+    const cliente =
+      facBundle?.cliente ||
+      medDetalle?.cliente ||
+      fallbacks?.cliente ||
+      medidorActual?.cliente;
+    const medidor =
+      facBundle?.medidor ||
+      medDetalle?.medidor ||
+      fallbacks?.medidor ||
+      medidorActual?.medidor;
+    const factura = comp.esConceptoPersonalizado
       ? null
       : facBundle?.factura ||
-        medidorActual?.facturas.find((f) => f.id === comprobantePago.facturaId) ||
+        fallbacks?.factura ||
+        medidorActual?.facturas.find((f) => f.id === comp.facturaId) ||
         null;
 
     if (!cliente || !medidor) return null;
-    if (!comprobantePago.esConceptoPersonalizado && !factura) return null;
+    if (!comp.esConceptoPersonalizado && !factura) return null;
 
     return generarComprobantePagoPDF({
       factura,
@@ -342,16 +409,16 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
       medidor,
       detalles: facBundle?.detalles || factura?.detalles,
       tarifa: db.getTarifasVigentes(),
-      numeroRecibo: comprobantePago.recibo,
-      fechaPago: comprobantePago.fechaPago,
-      montoAbonado: comprobantePago.monto,
-      metodoPago: comprobantePago.metodo,
+      numeroRecibo: comp.recibo,
+      fechaPago: comp.fechaPago,
+      montoAbonado: comp.monto,
+      metodoPago: comp.metodo,
       cobradorNombre:
-        comprobantePago.cobradorNombre || user?.nombre || user?.email || 'Caja Central',
-      saldoRestante: comprobantePago.saldoRestante,
-      tipoComprobante: comprobantePago.tipoComprobante,
-      esConceptoPersonalizado: comprobantePago.esConceptoPersonalizado,
-      conceptoPersonalizado: comprobantePago.conceptoPersonalizado,
+        comp.cobradorNombre || user?.nombre || user?.email || 'Caja Central',
+      saldoRestante: comp.saldoRestante,
+      tipoComprobante: comp.tipoComprobante,
+      esConceptoPersonalizado: comp.esConceptoPersonalizado,
+      conceptoPersonalizado: comp.conceptoPersonalizado,
     });
   };
 
@@ -757,7 +824,7 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
               <div className="p-4 bg-red-50 border border-red-200 rounded-xl space-y-2">
                 <div className="text-xs font-bold text-red-800">MEDIDOR CORTADO</div>
                 <p className="text-xs text-red-700">
-                  Para restablecer el servicio debe cobrar el total de boletas + mora congelada + tasa de reconexión (60.000 Gs) + ERSSAN (2%).
+                  Para restablecer el servicio debe cobrar el saldo de las boletas impagas (mora incluida) + tasa de reconexión (60.000 Gs) + ERSSAN (2%).
                 </p>
                 <div className="text-sm font-bold text-stone-900">
                   Total Liquidación: {formatGs(medidorActual.liquidacionReconexion.totalPagar)}
@@ -1005,16 +1072,31 @@ export const CajaCobranzasView: React.FC<CajaCobranzasViewProps> = ({
                             <FileDown className="w-4 h-4" />
                           </button>
 
-                          {/* Botón Cobrar en Caja (Total o Parcial) */}
+                          {/* Botón Cobrar en Caja (Total o Parcial) — Si el medidor está cortado, abre el Modal de Registrar Reconexión */}
                           {f.estado !== 'pagada' && f.estado !== 'anulada' && f.estado !== 'refinanciada' && (
                             <button
                               type="button"
                               disabled={guardandoCobro || procesandoReconexion}
-                              onClick={() => abrirModalCobro(f)}
+                              onClick={() => {
+                                if (medidorActual.medidor?.estado === 'cortado') {
+                                  setModalReconexionOpen(true);
+                                } else {
+                                  abrirModalCobro(f);
+                                }
+                              }}
+                              title={
+                                medidorActual.medidor?.estado === 'cortado'
+                                  ? 'Medidor cortado: abrir Registrar Reconexión'
+                                  : 'Cobrar boleta'
+                              }
                               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs rounded-lg shadow-xs flex items-center gap-1 cursor-pointer transition-colors"
                             >
                               <DollarSign className="w-4 h-4" />
-                              <span>Cobrar</span>
+                              <span>
+                                {medidorActual.medidor?.estado === 'cortado'
+                                  ? 'Cobrar / Reconexión'
+                                  : 'Cobrar'}
+                              </span>
                             </button>
                           )}
                         </div>

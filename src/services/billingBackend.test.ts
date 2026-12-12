@@ -2533,9 +2533,9 @@ test('30. Base ERSSAN 2%: incluye TODOS los conceptos (incluyendo deuda_anterior
   assert.equal(res132.detalles.find((d) => d.concepto === 'erssan')?.monto, 2488);
   assert.equal(res132.factura.total, 126882);
 
-  // 4) Factura de regularización (reconexión): incluye deuda_anterior en base ERSSAN
-  // deuda_anterior = 85.394, mora_congelada = 6.000, cargos = 14.000, reconexión = 60.000
-  // Base ERSSAN = 85.394 + 6.000 + 14.000 + 60.000 = 165.394 -> ERSSAN = 3.308 -> Total = 168.702
+  // 4) Factura de regularización (reconexión): deuda_anterior ya incluye mora, más cargos + reconexión en base ERSSAN
+  // deuda_anterior = 85.394, cargos = 14.000, reconexión = 60.000
+  // Base ERSSAN = 85.394 + 14.000 + 60.000 = 159.394 -> ERSSAN = 3.188 -> Total = 162.582
   const reg = generarFacturaRegularizacion({
     medidor: { ...medidorBase, id: 'med-132-reg', estado: 'cortado', mora_congelada: 6000 },
     clienteId: 'cli-test-01',
@@ -2545,8 +2545,9 @@ test('30. Base ERSSAN 2%: incluye TODOS los conceptos (incluyendo deuda_anterior
     correlativoPorMedidor: 4,
   });
   assert.equal(reg.detalles.find((d) => d.concepto === 'deuda_anterior')?.monto, 85394);
-  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 3308);
-  assert.equal(reg.factura.total, 168702);
+  assert.equal(reg.detalles.some((d) => d.concepto === 'mora'), false);
+  assert.equal(reg.detalles.find((d) => d.concepto === 'erssan')?.monto, 3188);
+  assert.equal(reg.factura.total, 162582);
 
   // 5) Recálculo de ERSSAN al editar una lectura con factura impaga asociada (incluye deuda_anterior)
   db.clearData();
@@ -2657,7 +2658,7 @@ test('31. Reconexión con checkbox marcado (incluirReconexion=true): cobra recon
     numero_boleta_medidor: 1,
   });
 
-  // Base = 85.394 + 6.000 + 60.000 = 151.394 -> ERSSAN = 3.028 -> Total = 154.422
+  // Base = 85.394 + 60.000 = 145.394 -> ERSSAN = 2.908 -> Total = 148.302
   const res = await db.confirmarReconexionAsync(med.id, {
     cobradorId: 'admin-1',
     metodoPago: 'efectivo',
@@ -2667,8 +2668,9 @@ test('31. Reconexión con checkbox marcado (incluirReconexion=true): cobra recon
 
   assert.equal(res.medidor.estado, 'activo');
   assert.equal(res.facturaRegularizacion.detalles?.find((d) => d.concepto === 'reconexion')?.monto, 60000);
-  assert.equal(res.facturaRegularizacion.detalles?.find((d) => d.concepto === 'erssan')?.monto, 3028);
-  assert.equal(res.facturaRegularizacion.total, 154422);
+  assert.equal(res.facturaRegularizacion.detalles?.some((d) => d.concepto === 'mora'), false);
+  assert.equal(res.facturaRegularizacion.detalles?.find((d) => d.concepto === 'erssan')?.monto, 2908);
+  assert.equal(res.facturaRegularizacion.total, 148302);
   assert.equal(res.cargoReconexionDiferida, null);
   assert.equal(db.getFullData().cargos_pendientes.length, 0);
 });
@@ -2716,11 +2718,12 @@ test('32. Reconexión con checkbox desmarcado (incluirReconexion=false): excluye
     numero_boleta_medidor: 1,
   });
 
-  // Verificar liquidación previa sin reconexión: base = 85.394 + 6.000 = 91.394 -> ERSSAN = 1.828 -> Total = 93.222
+  // Verificar liquidación previa sin reconexión: base = 85.394 -> ERSSAN = 1.708 -> Total = 87.102
   const liqSinRec = liquidarReconexion(med, db.getFullData().facturas, TARIFAS_DEFAULT, [], false);
   assert.equal(liqSinRec.montoReconexion, 0);
-  assert.equal(liqSinRec.montoErssan, 1828);
-  assert.equal(liqSinRec.totalPagar, 93222);
+  assert.equal(liqSinRec.mora, 0);
+  assert.equal(liqSinRec.montoErssan, 1708);
+  assert.equal(liqSinRec.totalPagar, 87102);
 
   const insertedTables: Array<{ table: string; payload: any }> = [];
   const fakeSb: any = {
@@ -2754,11 +2757,12 @@ test('32. Reconexión con checkbox desmarcado (incluirReconexion=false): excluye
     { clientOverride: fakeSb }
   );
 
-  // Regularización sin concepto 'reconexion'
+  // Regularización sin concepto 'reconexion' ni 'mora'
   assert.equal(res.medidor.estado, 'activo');
   assert.equal(res.facturaRegularizacion.detalles?.some((d) => d.concepto === 'reconexion'), false);
-  assert.equal(res.facturaRegularizacion.detalles?.find((d) => d.concepto === 'erssan')?.monto, 1828);
-  assert.equal(res.facturaRegularizacion.total, 93222);
+  assert.equal(res.facturaRegularizacion.detalles?.some((d) => d.concepto === 'mora'), false);
+  assert.equal(res.facturaRegularizacion.detalles?.find((d) => d.concepto === 'erssan')?.monto, 1708);
+  assert.equal(res.facturaRegularizacion.total, 87102);
 
   // Cargo pendiente creado en memoria y en Supabase
   const cargo = res.cargoReconexionDiferida;
